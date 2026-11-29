@@ -2720,8 +2720,9 @@ _id46=$( ( cd "$SB46" && EXIT_UUID="" EXIT_HY_PW="" bash -c '
 
 # 46.5b 生成即落盘：env 里必须出现同名键（否则配置与订阅会各生成一套凭据）
 _env46=$(mktemp); printf 'EXIT_VL_UUID=""\nEXIT_HY_PW=""\n' > "$_env46"
-( ENV_FILE="$_env46"
-  source "$TARGET" >/dev/null 2>&1
+( source "$TARGET" >/dev/null 2>&1
+  ENV_FILE="$_env46"
+  unset EXIT_VL_UUID EXIT_HY_PW
   exit_slot_creds 1
   a=$(grep -oP '^EXIT_VL_UUID="\K[^"]+' "$_env46")
   [ -n "$a" ] && [ "$a" = "$SE_UUID" ] && echo persisted || echo lost

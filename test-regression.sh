@@ -2765,6 +2765,16 @@ else
     bad "46.6b provider.yaml 基础节点被槽凭据污染" "base=$_base46 slot=$_slot46"
 fi
 
+# 46.8 订阅 server 不能用只在本机 hosts 里的假域名
+_h8=$( ( source "$TARGET" >/dev/null 2>&1
+        SERVER_IP="public-ip-notdns"; TARGET_HOST="node.example.test"
+        sync_env_locals; echo "$server_ip" ) 2>/dev/null )
+if [[ "$_h8" == "node.example.test" ]]; then
+    ok "46.8 有域名时订阅 server 用域名（不用假 hostname）"
+else
+    bad "46.8 订阅 server 仍是 SERVER_IP 假域名" "$_h8"
+fi
+
 # 46.7 同一槽重复 apply 不产生重名 user（sing-box 会因 name 重复拒绝启动）
 (
   CONF_FILE="$SB46/cfg.json"

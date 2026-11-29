@@ -2994,7 +2994,17 @@ sync_env_locals() {
     # 槽 1 只支持 Hysteria2 落地；这里只派生「有无中转」判断用的地址。
     EXIT_SERVER=""
     [[ "$EXIT_TYPE" == "hy2" ]] && EXIT_SERVER="${EXIT_HY_SERVER:-}"
-    node_prefix="$NODE_PREFIX"; server_ip="$SERVER_IP"
+    node_prefix="$NODE_PREFIX"
+    # 订阅里的 server 必须能被客户端公网解析。主机商常把 SERVER_IP 写成
+    # public-ip-xxxx 这类只在本机 /etc/hosts 里有的假域名，直接用会导致
+    # 所有节点「连不上」（Hy2 因为有独立域名反而正常）。优先用域名，其次解析成 IP。
+    server_ip="$SERVER_IP"
+    if [[ -n "${TARGET_HOST:-}" && "${TARGET_HOST}" != "ip" ]]; then
+        server_ip="$TARGET_HOST"
+    elif [[ ! "$server_ip" =~ ^[0-9a-fA-F:.]+$ ]]; then
+        server_ip=$(getent hosts "$server_ip" 2>/dev/null | awk '{print $1; exit}')
+        [[ -z "$server_ip" ]] && server_ip=$(detect_public_ip 2>/dev/null || true)
+    fi
     vl_port="$VL_PORT"; vl_sni="$VL_SNI"; user_uuid="$VL_UUID"
     vl_privkey="$VL_PRIVKEY"; vl_pubkey="$VL_PUBKEY"; vl_shortid="$VL_SHORTID"
     hy_domain="${HY_DOMAIN:-}"; target_host="${TARGET_HOST:-$SERVER_IP}"

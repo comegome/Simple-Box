@@ -2682,6 +2682,22 @@ exit_slot_env() {
     SE_PW="$(exit_slot_get "$n" PW)"
 }
 
+# 单键写回 env（原子）。槽凭据必须「生成即落盘」：否则配置渲染与订阅渲染
+# 各自调用一次 exit_slot_creds，会各生成一套，服务端与客户端凭据对不上。
+env_put_kv() {
+    local k="$1" v="$2" tmp
+    [[ -n "${ENV_FILE:-}" && -f "$ENV_FILE" ]] || return 0
+    tmp=$(mktemp "${ENV_FILE}.tmp.XXXXXX") || return 1
+    awk -v k="$k" -v v="$v" '
+        BEGIN { done = 0 }
+        $0 ~ "^" k "=" { print k "=\"" v "\""; done = 1; next }
+        { print }
+        END { if (!done) print k "=\"" v "\"" }
+    ' "$ENV_FILE" > "$tmp" || { rm -f "$tmp"; return 1; }
+    chmod 600 "$tmp" 2>/dev/null
+    mv -f "$tmp" "$ENV_FILE"
+}
+
 # 读取槽凭据；为空时生成一次并写回同名全局（随后由 write_env_config 落盘）。
 # 生成后就固定，重跑菜单不会轮换——换凭据是显式动作，不是副作用。
 exit_slot_creds() {
@@ -2690,10 +2706,12 @@ exit_slot_creds() {
     if [[ -z "$u" ]]; then
         u=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || python3 -c 'import uuid;print(uuid.uuid4())')
         exit_slot_set "$n" UUID "$u"
+        env_put_kv "$(exit_slot_field_var "$n" UUID)" "$u"
     fi
     if [[ -z "$pw" ]]; then
         pw=$(openssl rand -hex 12 2>/dev/null || od -An -tx1 -N12 /dev/urandom | tr -d ' \n')
         exit_slot_set "$n" PW "$pw"
+        env_put_kv "$(exit_slot_field_var "$n" PW)" "$pw"
     fi
     SE_UUID="$u"; SE_PW="$pw"
 }
@@ -3730,7 +3748,13 @@ exit_slot_field_var() {
         esac
     else
         [[ "$f" == "SKIP" ]] && f="SKIP_CERT"
-        printf 'EXIT%s_%s' "$n" "$f"
+        # 槽凭据字段与槽 1 同名（EXIT<n>_VL_UUID / EXIT<n>_HY_PW），
+        # 不写成 EXIT<n>_UUID，否则槽 1 与槽 n 的命名规则会分叉。
+        case "$f" in
+            UUID) printf 'EXIT%s_VL_UUID' "$n" ;;
+            PW)   printf 'EXIT%s_HY_PW' "$n" ;;
+            *)    printf 'EXIT%s_%s' "$n" "$f" ;;
+        esac
     fi
 }
 

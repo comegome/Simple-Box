@@ -2718,6 +2718,21 @@ _id46=$( ( cd "$SB46" && EXIT_UUID="" EXIT_HY_PW="" bash -c '
 [[ "$_id46" == "same" ]] && ok "46.5 槽凭据生成后重跑不变（幂等）" \
     || bad "46.5 槽凭据每次重跑都会被轮换" "$_id46"
 
+# 46.5b 生成即落盘：env 里必须出现同名键（否则配置与订阅会各生成一套凭据）
+_env46=$(mktemp); printf 'EXIT_VL_UUID=""\nEXIT_HY_PW=""\n' > "$_env46"
+( ENV_FILE="$_env46"
+  source "$TARGET" >/dev/null 2>&1
+  exit_slot_creds 1
+  a=$(grep -oP '^EXIT_VL_UUID="\K[^"]+' "$_env46")
+  [ -n "$a" ] && [ "$a" = "$SE_UUID" ] && echo persisted || echo lost
+) > "$SB46/persist46" 2>/dev/null
+if [[ "$(cat "$SB46/persist46")" == "persisted" ]]; then
+    ok "46.5b 生成的槽凭据立刻写回 env"
+else
+    bad "46.5b 槽凭据没有落盘（配置与订阅会不一致）" "$(cat "$SB46/persist46")"
+fi
+rm -f "$_env46"
+
 # 46.6 订阅里槽位节点用主端口 + 该槽自己的 uuid
 (
   CONF_FILE="$SB46/cfg.json"

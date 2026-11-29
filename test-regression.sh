@@ -1020,20 +1020,23 @@ apply_exit_config
 [[ "$(md5sum "$CONF_FILE" | cut -d' ' -f1)" == "$_md5_none" ]] \
     && ok "17.1 EXIT_TYPE=none 配置字节不变" || bad "17.1 none 仍改动了配置"
 
-# 17.2 hy2 出口：4 个 inbound + exit-out + route
+# 17.2 多 user 出口：不新增 inbound，主入站上多一个 user + auth_user 规则
 EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"; EXIT_HY_PASS="exitpass17"
 EXIT_HY_SNI="isif.example.com"; EXIT_ENTRY_VL="2053"; EXIT_ENTRY_HY="2054"
 apply_exit_config
 _tags=$(python3 -c "import json;print(' '.join(i['tag'] for i in json.load(open('$CONF_FILE'))['inbounds']))")
 _ob=$(python3 -c "import json;d=json.load(open('$CONF_FILE'));o=[x for x in d['outbounds'] if x['tag']=='exit-out'][0];print(o['type'],o['server_port'])")
-_rt=$(python3 -c "import json;d=json.load(open('$CONF_FILE'));r=d.get('route',{});print(len(r.get('rules',[])), r.get('final'))")
-[[ "$_tags" == *exit-vless-in* && "$_tags" == *exit-hy2-in* && "$_ob" == "hysteria2 8443" && "$_rt" == "2 direct" ]] \
-    && ok "17.2 hy2 出口：链式入口 + exit-out + route final=direct" \
-    || bad "17.2 hy2 出口结构异常" "$_tags / $_ob / $_rt"
+_usr=$(python3 -c "import json;d=json.load(open('$CONF_FILE'));i=[x for x in d['inbounds'] if x['tag']=='vless-reality-in'][0];print(' '.join(u.get('name','-') for u in i['users']))")
+_hyu=$(python3 -c "import json;d=json.load(open('$CONF_FILE'));i=[x for x in d['inbounds'] if x['tag']=='hy2-in'][0];print(' '.join(u.get('name','-') for u in i['users']))")
+_rule=$(python3 -c "import json;d=json.load(open('$CONF_FILE'));r=[x for x in d['route']['rules'] if x.get('auth_user')];print(r[0]['auth_user'][0], r[0]['outbound'], len(r))")
+[[ "$_tags" == "vless-reality-in hy2-in" && "$_usr" == *exit1* && "$_hyu" == *exit1* \
+   && "$_ob" == "hysteria2 8443" && "$_rule" == "exit1 exit-out 1" ]] \
+    && ok "17.2 多 user 出口：主入站加 user + auth_user→exit-out，无新增 inbound" \
+    || bad "17.2 多 user 出口结构异常" "$_tags / $_usr / $_hyu / $_ob / $_rule"
 
-# 17.3 出口端口与主入口不冲突
+# 17.3 所有槽共用主入口端口
 _ports=$(python3 -c "import json;print(sorted(i['listen_port'] for i in json.load(open('$CONF_FILE'))['inbounds']))")
-[[ "$_ports" == "[443, 2053, 2054, 8443]" ]] && ok "17.3 四个入口端口正确" || bad "17.3 端口集合异常" "$_ports"
+[[ "$_ports" == "[443, 8443]" ]] && ok "17.3 只有 443/8443 两个端口，出口不占新端口" || bad "17.3 端口集合异常" "$_ports"
 
 # 17.4 订阅里出现 -SG 节点（由生成器直接产出，不再后处理）
 EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"
@@ -1048,8 +1051,12 @@ generate_full_client_config "fn.example.com" tok17 FN 203.0.113.11 443 \
   11111111-1111-1111-1111-111111111111 gh.example.com PBK17 ab12cd34 8443 8443 hypass17
 grep -q 'FN-VLESS-Reality-SG' "$WEB_DIR/tok17/config.yaml" && grep -q 'FN-Hysteria2-SG' "$WEB_DIR/tok17/config.yaml" \
     && ok "17.4 订阅 config.yaml 含两条链式节点" || bad "17.4 订阅缺少链式节点"
-grep -q 'port: 2053' "$WEB_DIR/tok17/provider.yaml" && grep -q 'port: 2054' "$WEB_DIR/tok17/provider.yaml" \
-    && ok "17.5 provider.yaml 端口为 2053/2054" || bad "17.5 provider 端口异常"
+_sg_blk=$(awk '/name: "FN-VLESS-Reality-SG"/{f=1} f{print} f&&/password:|short-id:/{exit}' "$WEB_DIR/tok17/provider.yaml")
+if grep -q 'port: 443' <<<"$_sg_blk" && ! grep -q '11111111-1111-1111-1111-111111111111' <<<"$_sg_blk"; then
+    ok "17.5 槽位节点用主端口 443 + 自己的 uuid"
+else
+    bad "17.5 provider 端口/uuid 异常" "$(tr '\n' ' ' <<<"$_sg_blk" | cut -c1-120)"
+fi
 _nlinks=$(grep -c '://' "$WEB_DIR/tok17/links.txt")
 [[ "$_nlinks" -eq 4 ]] && ok "17.6 links.txt 共 4 条链接" || bad "17.6 链接条数异常" "$_nlinks"
 grep -A1 -- '- "FN-VLESS-Reality-SG"' "$WEB_DIR/tok17/config.yaml" | grep -q 'DIRECT\|FN-' \
@@ -1068,7 +1075,7 @@ awk '/FN-Hysteria2-SG/,/FN-VLESS|^EOF|^$/' "$WEB_DIR/tok17/provider.yaml" | grep
     && bad "17.11 -SG 节点带了端口跳跃" || ok "17.11 -SG 节点不含 ports（避免跳到主入口）"
 
 # 17.12 旧版分协议字段（EXIT_VL_*）已彻底移除
-if grep -q 'EXIT_VL_' "$TARGET"; then
+if grep -qE 'EXIT_VL_(PORT|SNI|TYPE)' "$TARGET"; then
     bad "17.12 仍残留 EXIT_VL_* 字段"
 else
     ok "17.12 EXIT_VL_* 字段已全部移除"
@@ -1395,7 +1402,7 @@ _cs=$(clean_suffixes "example.com bad!! corp.net" 2>/dev/null)
 
 # 25.5/25.6 node_port：直连取主端口、出口取链式端口，协议停用时为空
 vl_port=443; hy_port=8443; EXIT_ENTRY_VL=2053; EXIT_ENTRY_HY=2054
-[[ "$(node_port reality direct)" == "443" && "$(node_port hy2 exit)" == "2054" ]] \
+[[ "$(node_port reality direct)" == "443" && "$(node_port hy2 exit)" == "8443" ]] \
     && ok "25.5 node_port 直连/出口取值正确" || bad "25.5 node_port 取值错误"
 vl_port=""; hy_port=""
 [[ -z "$(node_port reality direct)" && -z "$(node_port hy2 exit)" ]] \
@@ -1596,11 +1603,17 @@ PY
   EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"; EXIT_HY_PASS="p9"
   EXIT_HY_SNI="isif.example.com"; EXIT_ENTRY_VL="2053"; EXIT_ENTRY_HY="2054"; EXIT_LABEL="ISIF"
   apply_exit_config
-  python3 -c "import json,sys;d=json.load(open('$SB30/cfg.json'));print(' '.join(i['tag'] for i in d['inbounds']))" > "$SB30/tags"
+  python3 -c "
+import json
+d=json.load(open('$SB30/cfg.json'))
+u=[x for x in d['inbounds'] if x['tag']=='vless-reality-in'][0]['users']
+r=[x for x in d['route']['rules'] if x.get('auth_user')]
+print('users=%s rules=%s' % (' '.join(y.get('name','-') for y in u), len(r)))
+" > "$SB30/tags"
 )
 _tags30=$(cat "$SB30/tags" 2>/dev/null || true)
-[[ "$_tags30" == *exit-hy2-in* && "$_tags30" == *exit-vless-in* ]] \
-    && ok "30.3 未 sync 时也按 EXIT_HY_* 追加中转单元" \
+[[ "$_tags30" == "users=- exit1 rules=1" ]] \
+    && ok "30.3 未 sync 时也按 EXIT_HY_* 追加 user 与路由" \
     || bad "30.3 未 sync 时 apply_exit_config 静默返回、中转消失" "$_tags30"
 
 # 30.4 配置渲染按槽循环，不再读单一 EXIT_TYPE 后直接返回
@@ -1683,13 +1696,13 @@ _tags31=$(sed -n 1p "$SB31/snap1" 2>/dev/null || true)
 _outs31=$(sed -n 2p "$SB31/snap1" 2>/dev/null || true)
 _rules31=$(sed -n 3p "$SB31/snap1" 2>/dev/null || true)
 _ports31=$(sed -n 4p "$SB31/snap1" 2>/dev/null || true)
-[[ "$_tags31" == *exit2-vless-in* && "$_tags31" == *exit2-hy2-in* && "$_outs31" == *exit2-out* && "$_rules31" == "4" ]] \
-    && ok "31.1 槽 2 生成 exit2-vless-in / exit2-hy2-in / exit2-out + 两条路由" \
+[[ "$_tags31" == "vless-reality-in hy2-in" && "$_outs31" == *exit-out* && "$_outs31" == *exit2-out* && "$_rules31" == "2" ]] \
+    && ok "31.1 两个槽各生成一条 auth_user 规则，不新增 inbound" \
     || bad "31.1 槽 2 结构异常" "tags=$_tags31 outs=$_outs31 rules=$_rules31"
-[[ "$_ports31" == "2053 2054 2063 2064 443 8443" ]] \
-    && ok "31.1 四个链式入口端口 2053/2054/2063/2064" \
+[[ "$_ports31" == "443 8443" ]] \
+    && ok "31.1 两个槽共用 443/8443" \
     || bad "31.1 入口端口集合异常" "$_ports31"
-if diff -q "$SB31/snap1" "$SB31/snap2" >/dev/null 2>&1 && grep -q 'exit2-vless-in' <<<"$_tags31"; then
+if diff -q "$SB31/snap1" "$SB31/snap2" >/dev/null 2>&1 && [[ "$_rules31" == "2" ]]; then
     ok "31.2 两条写配置路径产出一致（都保留两组出口）"
 else
     bad "31.2 两条写配置路径结果不一致" "$(diff "$SB31/snap1" "$SB31/snap2" 2>/dev/null | head -4)"
@@ -1714,7 +1727,8 @@ _slots_active=$( (unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI EXIT_UUID EXIT_
   EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"; EXIT_HY_PASS="p1"
   EXIT2_SERVER=""; EXIT2_PORT=""; EXIT2_PASS=""
   exit_active_slots | tr '\n' ' ') )
-[[ "$_s1" == "vless-reality-in hy2-in exit-vless-in exit-hy2-in" && "$_s1o" == "direct exit-out" \
+_s1rule=$(sed -n 3p "$SB31/slot1only" 2>/dev/null || true)
+[[ "$_s1" == "vless-reality-in hy2-in" && "$_s1o" == "direct exit-out" && "$_s1rule" == "1" \
    && "$_max31" == "4" && "$_slots_active" == "1 " ]] \
     && ok "31.3 槽 2 为空时只生成槽 1 的中转单元（槽 2 结构存在但不生效）" \
     || bad "31.3 槽 2 为空仍产生多余结构" "$_s1 / $_s1o"
@@ -1728,8 +1742,8 @@ _slots_active=$( (unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI EXIT_UUID EXIT_
   write_env_config 2>/dev/null || true
 )
 _n31=$(grep -c '^EXIT2_' "$SB31/env2.conf" 2>/dev/null || true)
-if [[ "$_n31" == "8" ]] && grep -q '^NODE_PREFIX="SB"' "$SB31/env2.conf" 2>/dev/null; then
-    ok "31.3 env 写回全部 8 个 EXIT2_* 字段（空值）"
+if [[ "$_n31" == "10" ]] && grep -q '^EXIT2_VL_UUID=' "$SB31/env2.conf" 2>/dev/null && grep -q '^NODE_PREFIX="SB"' "$SB31/env2.conf" 2>/dev/null; then
+    ok "31.3 env 写回全部 10 个 EXIT2_* 字段（含 VL_UUID/HY_PW）"
 else
     bad "31.3 env 缺少 EXIT2_* 字段或主字段没写出" "EXIT2=${_n31:-0} 个"
 fi
@@ -1761,7 +1775,7 @@ fi
   write_env_config 2>/dev/null || true
 )
 _n3=$(grep -c '^EXIT3_' "$SB31/env4.conf" 2>/dev/null || true)
-if [[ "$_n3" == "8" ]] && grep -q '^EXIT4_SERVER=""' "$SB31/env4.conf" 2>/dev/null; then
+if [[ "$_n3" == "10" ]] && grep -q '^EXIT4_SERVER=""' "$SB31/env4.conf" 2>/dev/null; then
     ok "31.4b 槽 3 写回 8 个字段、槽 4 以空值占位（上限 4）"
 else
     bad "31.4b 槽 3/4 字段写回异常" "EXIT3 共 ${_n3:-0} 个"
@@ -1886,8 +1900,12 @@ for _nm in "SB-Hysteria2-ISIF" "SB-Hysteria2-SL"; do
 done
 [[ "$_ok31" == "1" ]] && ok "31.9 两个出口各生成节点并被策略组引用" \
     || bad "31.9 出口节点/策略组缺失"
-grep -q 'port: 2063' "$SB31/web2/tok32/provider.yaml" && grep -q 'port: 2064' "$SB31/web2/tok32/provider.yaml" \
-    && ok "31.9 槽 2 节点端口为 2063/2064" || bad "31.9 槽 2 节点端口异常"
+_sl_blk=$(awk '/name: "SB-Hysteria2-SL"/{f=1} f{print} f&&/password:/{exit}' "$SB31/web2/tok32/provider.yaml")
+if grep -q 'port: 8443' <<<"$_sl_blk"; then
+    ok "31.9 槽 2 节点也走主端口 8443（靠密码区分）"
+else
+    bad "31.9 槽 2 节点端口异常" "$(tr '\n' ' ' <<<"$_sl_blk" | cut -c1-80)"
+fi
 
 # 31.10 订阅 YAML 可被真内核解析（mihomo 可用时）
 if command -v mihomo >/dev/null 2>&1; then
@@ -2638,6 +2656,113 @@ else
 fi
 CONF_DIR=$_s45_dir; CONF_FILE=$_s45_conf
 rm -rf "$_sb45"
+
+group "46. 多 user 出口（一个端口 N 个 user + auth_user 路由）"
+
+SB46=$(mktemp -d)
+mk46cfg() {
+    python3 - "$1" <<'PYEOF'
+import json, sys
+d = {"log": {"level": "warn"},
+     "inbounds": [
+       {"type": "vless", "tag": "vless-reality-in", "listen": "0.0.0.0", "listen_port": 443,
+        "users": [{"uuid": "11111111-1111-1111-1111-111111111111"}],
+        "tls": {"enabled": True, "server_name": "gh.example.com"}},
+       {"type": "hysteria2", "tag": "hy2-in", "listen": "0.0.0.0", "listen_port": 8443,
+        "users": [{"password": "x"}],
+        "tls": {"enabled": True, "certificate_path": "/tmp/c.cer", "key_path": "/tmp/c.key"}}],
+     "outbounds": [{"type": "direct", "tag": "direct"}]}
+json.dump(d, open(sys.argv[1], "w"))
+PYEOF
+}
+mk46cfg "$SB46/cfg.json"
+
+# 46.1-46.3：两个槽只加 user + 规则，不加 inbound
+(
+  CONF_FILE="$SB46/cfg.json"
+  unset EXIT_UUID EXIT_PBK EXIT_SID
+  EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"; EXIT_HY_PASS="p1"
+  EXIT_HY_SNI="isif.example.com"; EXIT_LABEL="ISIF"
+  EXIT2_SERVER="sl.example.com"; EXIT2_PORT="8443"; EXIT2_PASS="p2"; EXIT2_SNI="sl.example.com"
+  EXIT2_LABEL="SL"
+  apply_exit_config
+  python3 -c "
+import json
+d=json.load(open('$SB46/cfg.json'))
+tags=' '.join(i['tag'] for i in d['inbounds'])
+vl=[x for x in d['inbounds'] if x['tag']=='vless-reality-in'][0]['users']
+hy=[x for x in d['inbounds'] if x['tag']=='hy2-in'][0]['users']
+r=[x for x in d['route']['rules'] if x.get('auth_user')]
+print('tags=' + tags)
+print('users=%d hyusers=%d' % (len(vl), len(hy)))
+print('rules=' + ' '.join(x['auth_user'][0] + '>' + x['outbound'] for x in r))
+print('uuid_ok=' + str(len({u['uuid'] for u in vl}) == len(vl)))
+" > "$SB46/out"
+)
+_out46=$(cat "$SB46/out")
+grep -q 'tags=vless-reality-in hy2-in' <<<"$_out46" \
+    && ok "46.1 槽位不再生成独立 inbound" || bad "46.1 仍生成出口 inbound" "$_out46"
+grep -q 'users=3 hyusers=3' <<<"$_out46" \
+    && ok "46.2 主入站 user 数 = 1 基础 + 2 槽" || bad "46.2 user 数量不对" "$_out46"
+grep -q 'rules=exit1>exit-out exit2>exit2-out' <<<"$_out46" \
+    && ok "46.3 两条 auth_user 规则各指向自己的出站" || bad "46.3 auth_user 规则异常" "$_out46"
+grep -q 'uuid_ok=True' <<<"$_out46" \
+    && ok "46.4 每个 user 的 uuid 互不相同" || bad "46.4 user uuid 出现重复" "$_out46"
+
+# 46.5 凭据幂等：连续两次不换值
+_id46=$( ( cd "$SB46" && EXIT_UUID="" EXIT_HY_PW="" bash -c '
+  source "'"$TARGET"'"
+  exit_slot_creds 1; a="$SE_UUID/$SE_PW"
+  exit_slot_creds 1; b="$SE_UUID/$SE_PW"
+  [ "$a" = "$b" ] && echo same || echo changed' ) 2>/dev/null )
+[[ "$_id46" == "same" ]] && ok "46.5 槽凭据生成后重跑不变（幂等）" \
+    || bad "46.5 槽凭据每次重跑都会被轮换" "$_id46"
+
+# 46.6 订阅里槽位节点用主端口 + 该槽自己的 uuid
+(
+  CONF_FILE="$SB46/cfg.json"
+  EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"; EXIT_HY_PASS="p1"
+  EXIT_HY_SNI="isif.example.com"; EXIT_LABEL="ISIF"
+  EXIT2_SERVER="sl.example.com"; EXIT2_PORT="8443"; EXIT2_PASS="p2"; EXIT2_SNI="sl.example.com"
+  EXIT2_LABEL="SL"
+  node_prefix="SB"; server_ip="203.0.113.11"; vl_port=443; hy_port=8443
+  user_uuid="11111111-1111-1111-1111-111111111111"; vl_sni="gh.example.com"
+  vl_pubkey="PBK"; vl_shortid="ab12cd34"; hy_password="hp"; CERT_MODE="domain"
+  WEB_DIR="$SB46/web"; mkdir -p "$WEB_DIR/tok46"
+  generate_full_client_config "sb.example.com" tok46 SB 203.0.113.11 443 \
+    "11111111-1111-1111-1111-111111111111" gh.example.com PBK ab12cd34 8443 8443 hp
+  exit_slot_env 2; printf '%s' "$SE_UUID" > "$SB46/u2"
+)
+_sl46=$(awk '/name: "SB-VLESS-Reality-SL"/{f=1} f{print} f&&/client-fingerprint:/{exit}' "$SB46/web/tok46/provider.yaml")
+if grep -q 'port: 443' <<<"$_sl46" && grep -q "$(cat "$SB46/u2")" <<<"$_sl46"; then
+    ok "46.6 槽 2 节点：主端口 443 + 该槽 uuid"
+else
+    bad "46.6 槽 2 节点端口/uuid 不对" "$(tr '\n' ' ' <<<"$_sl46" | cut -c1-100)"
+fi
+
+# 46.7 同一槽重复 apply 不产生重名 user（sing-box 会因 name 重复拒绝启动）
+(
+  CONF_FILE="$SB46/cfg.json"
+  EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"; EXIT_HY_PASS="p1"
+  EXIT_HY_SNI="isif.example.com"; EXIT_LABEL="ISIF"
+  EXIT2_SERVER="sl.example.com"; EXIT2_PORT="8443"; EXIT2_PASS="p2"; EXIT2_SNI="sl.example.com"; EXIT2_LABEL="SL"
+  apply_exit_config; apply_exit_config
+  python3 -c "
+import json, collections
+d = json.load(open('$SB46/cfg.json'))
+for t in ('vless-reality-in', 'hy2-in'):
+    ib = [x for x in d['inbounds'] if x['tag'] == t][0]
+    names = [u.get('name') for u in ib['users']]
+    print(t, len(names), len(set(names)))
+" > "$SB46/dup46"
+)
+if grep -q 'vless-reality-in 3 3' "$SB46/dup46" && grep -q 'hy2-in 3 3' "$SB46/dup46"; then
+    ok "46.7 重复 apply 不产生重名 user"
+else
+    bad "46.7 重复 apply 出现重名 user" "$(tr '\n' ' ' < "$SB46/dup46")"
+fi
+
+rm -rf "$SB46"
 
 group "14. 清理"
 rm -rf "$TMPD" "$TMPC2" "$TMPC3" "$TMPC4" /tmp/t41.out /tmp/t61.out /tmp/t62.out /tmp/t63.out 2>/dev/null

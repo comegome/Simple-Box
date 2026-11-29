@@ -1310,11 +1310,10 @@ proto_label() { case "$1" in reality) echo "VLESS-Reality" ;; hy2) echo "Hysteri
 node_port() {
     local _p="$1" _shape="${2:-direct}" _slot="${3:-1}" _port="" _v
     if [[ "$_shape" == "exit" ]]; then
+        # 多 user 模型：所有槽共用主入站端口，靠 uuid/密码区分槽位
         case "$_p" in
-            reality) _v="EXIT_ENTRY_VL"; [[ "$_slot" != "1" ]] && _v="EXIT${_slot}_ENTRY_VL"
-                     [[ -n "${vl_port:-}" ]] && _port="${!_v:-}" ;;
-            hy2)     _v="EXIT_ENTRY_HY"; [[ "$_slot" != "1" ]] && _v="EXIT${_slot}_ENTRY_HY"
-                     [[ -n "${hy_port:-}" ]] && _port="${!_v:-}" ;;
+            reality) _port="${vl_port:-}" ;;
+            hy2)     _port="${hy_port:-}" ;;
         esac
     else
         case "$_p" in
@@ -1336,7 +1335,11 @@ emit_nodes() {
     done
     for n in $(exit_active_slots); do
         exit_slot_env "$n"
+        exit_slot_creds "$n"
         _label="$SE_LABEL"
+        # proto_proxy / proto_link 读的是动态作用域里的 user_uuid / hy_password
+        user_uuid="$SE_UUID"
+        hy_password="$SE_PW"
         for _p in $PROTOCOLS; do
             _port=$(node_port "$_p" exit "$n")
             [[ -n "$_port" ]] || continue
@@ -1839,9 +1842,11 @@ EXIT_SKIP_CERT="$(_env_dq "${EXIT_SKIP_CERT:-false}")"
 EXIT_LABEL="$(_env_dq "${EXIT_LABEL:-SG}")"
 EXIT_ENTRY_VL="$(_env_dq "${EXIT_ENTRY_VL:-2053}")"
 EXIT_ENTRY_HY="$(_env_dq "${EXIT_ENTRY_HY:-2054}")"
+EXIT_VL_UUID="$(_env_dq "${EXIT_VL_UUID:-}")"
+EXIT_HY_PW="$(_env_dq "${EXIT_HY_PW:-}")"
 EOF
         for ((_n = 2; _n <= EXIT_SLOTS_MAX; _n++)); do
-            for _f in SERVER PORT PASS SNI SKIP_CERT LABEL ENTRY_VL ENTRY_HY; do
+            for _f in SERVER PORT PASS SNI SKIP_CERT LABEL ENTRY_VL ENTRY_HY VL_UUID HY_PW; do
                 _v="EXIT${_n}_${_f}"
                 printf 'EXIT%d_%s="%s"\n' "$_n" "$_f" "$(_env_dq "${!_v:-}")" >> "$_env_tmp"
             done
@@ -2648,7 +2653,7 @@ exit_slot_env() {
     local n="${1:-1}" _v
     SE_TYPE="none"; SE_SERVER=""; SE_PORT=""; SE_SNI=""; SE_SKIP="false"
     SE_ENTRY_VL=""; SE_ENTRY_HY=""; SE_LABEL="SG"
-    SE_PASS=""
+    SE_PASS=""; SE_UUID=""; SE_PW=""
     if [[ "$n" == "1" ]]; then
         # 槽 1 沿用历史字段（EXIT_HY_*）；旧版 Reality 出口已移除，非 hy2 一律视为无出口
         SE_LABEL="${EXIT_LABEL:-SG}"
@@ -2673,6 +2678,24 @@ exit_slot_env() {
         _v="EXIT${n}_ENTRY_HY";  SE_ENTRY_HY="${!_v:-}"
         [[ -n "$SE_SERVER" ]] && SE_TYPE="hy2"
     fi
+    SE_UUID="$(exit_slot_get "$n" UUID)"
+    SE_PW="$(exit_slot_get "$n" PW)"
+}
+
+# 读取槽凭据；为空时生成一次并写回同名全局（随后由 write_env_config 落盘）。
+# 生成后就固定，重跑菜单不会轮换——换凭据是显式动作，不是副作用。
+exit_slot_creds() {
+    local n="${1:-1}" u pw
+    u=$(exit_slot_get "$n" UUID); pw=$(exit_slot_get "$n" PW)
+    if [[ -z "$u" ]]; then
+        u=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || python3 -c 'import uuid;print(uuid.uuid4())')
+        exit_slot_set "$n" UUID "$u"
+    fi
+    if [[ -z "$pw" ]]; then
+        pw=$(openssl rand -hex 12 2>/dev/null || od -An -tx1 -N12 /dev/urandom | tr -d ' \n')
+        exit_slot_set "$n" PW "$pw"
+    fi
+    SE_UUID="$u"; SE_PW="$pw"
 }
 
 # 槽位是否已配置：落点与端口都在
@@ -2710,62 +2733,71 @@ apply_exit_config() {
     (
         umask 077
         for n in "${slots[@]}"; do
-            exit_slot_env "$n"
+            exit_slot_env "$n"; exit_slot_creds "$n"
             printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
                 "$n" "$SE_SERVER" "$SE_PORT" "$SE_PASS" "$SE_SNI" "$SE_SKIP" \
-                "$SE_ENTRY_VL" "$SE_ENTRY_HY"
+                "$SE_UUID" "$SE_PW"
         done > "$tmp"
     ) || { rm -f "$tmp"; return 1; }
 
     python3 - "$CONF_FILE" "$tmp" <<'PY'
-import json, os, stat, sys, copy
+import json, os, stat, sys
 conf, src = sys.argv[1], sys.argv[2]
 d = json.load(open(conf))
 inb = d.get("inbounds", [])
 tags = {i["tag"]: i for i in inb}
 
-# 槽位数据：n, server, port, pass, sni, skip_cert, entry_vl, entry_hy
+# 槽位数据：n, server, port, pass, sni, skip_cert, vl_uuid, hy_pw
 rows = [l.rstrip("\n").split("\t") for l in open(src, encoding="utf-8") if l.strip()]
 slots = [r[0] for r in rows]
 D = {r[0]: r for r in rows}
+
 
 def f(n, i):
     r = D[n]
     return r[i] if i < len(r) else ""
 
+
 def rename(n, kind):
     return "exit-%s" % kind if n == "1" else "exit%s-%s" % (n, kind)
 
-def clone(src_tag, new_tag, port):
-    if not port or src_tag not in tags:
-        return None
-    c = copy.deepcopy(tags[src_tag]); c["tag"] = new_tag; c["listen_port"] = int(port)
-    return c
 
-# 幂等：先摘掉上一次追加的同类单元，重复应用不会再撞 duplicate inbound tag
+vl = tags.get("vless-reality-in")
+hy = tags.get("hy2-in")
+
+# 幂等：摘掉旧版每槽克隆的入站，清掉同名 user 与旧绑定规则
 own = {rename(n, k) for n in slots for k in ("vless-in", "hy2-in", "out")}
 inb = [i for i in inb if i["tag"] not in own]
 d["outbounds"] = [o for o in d.get("outbounds", []) if o.get("tag") not in own]
+names = {"exit%s" % n for n in slots}
+if vl is not None:
+    vl["users"] = [u for u in vl.get("users", []) if u.get("name") not in names]
+if hy is not None:
+    hy["users"] = [u for u in hy.get("users", []) if u.get("name") not in names]
 
-entries, outs, rules = [], [], []
+outs, rules = [], []
 for n in slots:
-    e = [x for x in (clone("vless-reality-in", rename(n, "vless-in"), f(n, 6)),
-                     clone("hy2-in", rename(n, "hy2-in"), f(n, 7))) if x]
     out_tag = rename(n, "out")
-    out = {"type": "hysteria2", "tag": out_tag,
-           "server": f(n, 1), "server_port": int(f(n, 2)),
-           "password": f(n, 3),
-           "tls": {"enabled": True,
-                   "server_name": f(n, 4) or f(n, 1),
-                   "insecure": f(n, 5) == "true"}}
-    entries += e; outs.append(out)
-    rules += [{"inbound": [x["tag"]], "outbound": out_tag} for x in e]
+    outs.append({"type": "hysteria2", "tag": out_tag,
+                 "server": f(n, 1), "server_port": int(f(n, 2)),
+                 "password": f(n, 3),
+                 "tls": {"enabled": True,
+                         "server_name": f(n, 4) or f(n, 1),
+                         "insecure": f(n, 5) == "true"}})
+    uname = "exit%s" % n
+    if vl is not None and f(n, 6):
+        vl.setdefault("users", []).append(
+            {"name": uname, "uuid": f(n, 6), "flow": "xtls-rprx-vision"})
+    if hy is not None and f(n, 7):
+        hy.setdefault("users", []).append({"name": uname, "password": f(n, 7)})
+    # 一个端口挂 N 个 user，各自绑各自的出站
+    rules.append({"auth_user": [uname], "outbound": out_tag})
 
-d["inbounds"] = inb + entries
+d["inbounds"] = inb
 d.setdefault("outbounds", []).extend(outs)
 _keep = [r for r in (d.get("route") or {}).get("rules", [])
          if r.get("outbound") not in {o["tag"] for o in outs}]
-d["route"] = {"rules": _keep + rules, "final": "direct"}
+d["route"] = {"rules": rules + _keep, "final": "direct"}
 # 同目录临时文件 + os.replace：写到一半被打断时旧配置完整保留
 tmp_conf = "%s.tmp.%d" % (conf, os.getpid())
 with open(tmp_conf, "w", encoding="utf-8") as fh:
@@ -3693,6 +3725,8 @@ exit_slot_field_var() {
             LABEL)    printf 'EXIT_LABEL' ;;
             ENTRY_VL) printf 'EXIT_ENTRY_VL' ;;
             ENTRY_HY) printf 'EXIT_ENTRY_HY' ;;
+            UUID)     printf 'EXIT_VL_UUID' ;;
+            PW)       printf 'EXIT_HY_PW' ;;
         esac
     else
         [[ "$f" == "SKIP" ]] && f="SKIP_CERT"

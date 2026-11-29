@@ -1376,7 +1376,7 @@ EOF
         hy2) cat <<EOF
   - name: "${_name}"
     type: hysteria2
-    server: ${domain_or_ip}
+    server: ${server_ip}
     port: ${_port}
     password: "${hy_password}"
     sni: ${domain_or_ip}
@@ -1394,7 +1394,7 @@ proto_link() {
             ;;
         hy2)
             local _ins="0"; [[ "${hy_skip_cert}" == "true" ]] && _ins="1"
-            echo "hy2://${hy_password}@${domain_or_ip}:${_port}/?sni=${domain_or_ip}&insecure=${_ins}#${_name}"
+            echo "hy2://${hy_password}@${server_ip}:${_port}/?sni=${domain_or_ip}&insecure=${_ins}#${_name}"
             ;;
     esac
 }
@@ -1748,7 +1748,8 @@ EOF
 # 调用方可先 set_env_scene，再覆盖个别字段（如 sub_token / sub_port），然后调 write_env_config。
 set_env_scene() {
     node_prefix="${1:-${NODE_PREFIX:-}}"
-    server_ip="$SERVER_IP"
+    connect_host="${CONNECT_HOST:-$SERVER_IP}"
+    server_ip="$connect_host"
     vl_port="$VL_PORT"
     vl_sni="$VL_SNI"
     user_uuid="$VL_UUID"
@@ -1765,11 +1766,13 @@ set_env_scene() {
 }
 
 write_env_config() {
+    # 连接地址只有一处来源：没显式给就退回 server_ip，避免各调用点各写一遍
+    local connect_host="${connect_host:-${server_ip:-}}"
     # 关键字段必须非空：这些值由调用方在函数内用 local 搬运，漏搬一行就会静默
     # 写入空串（曾导致 NODE_PREFIX="" 让节点名变成 "-VLESS-Reality"）。
     # 这里显式拦住，宁可报错也不写坏配置。
     local missing_keys="" v
-    for v in node_prefix server_ip vl_port vl_sni user_uuid vl_privkey vl_pubkey \
+    for v in node_prefix connect_host server_ip vl_port vl_sni user_uuid vl_privkey vl_pubkey \
              vl_shortid hy_port hy_password sub_port sub_token; do
         [[ -z "${!v:-}" ]] && missing_keys="${missing_keys} ${v}"
     done
@@ -1829,6 +1832,7 @@ VL_PRIVKEY="$(_env_dq "${vl_privkey}")"
 VL_PUBKEY="$(_env_dq "${vl_pubkey}")"
 VL_SHORTID="$(_env_dq "${vl_shortid}")"
 HY_DOMAIN="$(_env_dq "${hy_domain}")"
+CONNECT_HOST="$(_env_dq "${connect_host:-$server_ip}")"
 TARGET_HOST="$(_env_dq "${target_host}")"
 HY_PORT="$(_env_dq "${hy_port}")"
 HY_PASS="$(_env_dq "${hy_password}")"
@@ -2011,6 +2015,8 @@ install_node() {
     local server_ip
     server_ip=$(detect_public_ip || true)
     server_ip=${server_ip:-}
+    # 连接地址是安装期常量：重装沿用 env 里已有的 CONNECT_HOST，否则用探测到的 IP
+    local connect_host="${CONNECT_HOST:-$server_ip}"
     if [[ -z "$server_ip" ]]; then
         echo -e "${RED}无法探测本机公网 IPv4（curl icanhazip/ipify 均失败）。${PLAIN}"
         echo -e "${YELLOW}自签证书需要真实公网 IP，请检查网络后重试。${PLAIN}"
@@ -2995,19 +3001,14 @@ sync_env_locals() {
     EXIT_SERVER=""
     [[ "$EXIT_TYPE" == "hy2" ]] && EXIT_SERVER="${EXIT_HY_SERVER:-}"
     node_prefix="$NODE_PREFIX"
-    # 订阅里的 server 必须能被客户端公网解析。主机商常把 SERVER_IP 写成
-    # public-ip-xxxx 这类只在本机 /etc/hosts 里有的假域名，直接用会导致
-    # 所有节点「连不上」（Hy2 因为有独立域名反而正常）。优先用域名，其次解析成 IP。
-    server_ip="$SERVER_IP"
-    if [[ -n "${TARGET_HOST:-}" && "${TARGET_HOST}" != "ip" ]]; then
-        server_ip="$TARGET_HOST"
-    elif [[ ! "$server_ip" =~ ^[0-9a-fA-F:.]+$ ]]; then
-        server_ip=$(getent hosts "$server_ip" 2>/dev/null | awk '{print $1; exit}')
-        [[ -z "$server_ip" ]] && server_ip=$(detect_public_ip 2>/dev/null || true)
-    fi
+    # 唯一连接地址，安装期定死：CONNECT_HOST（老 env 没有该键时退回 SERVER_IP）。
+    # 渲染期不做任何「域名优先 / 解析 / 回退」——地址只有一处来源，域名只用于 TLS。
+    server_ip="${CONNECT_HOST:-$SERVER_IP}"
     vl_port="$VL_PORT"; vl_sni="$VL_SNI"; user_uuid="$VL_UUID"
     vl_privkey="$VL_PRIVKEY"; vl_pubkey="$VL_PUBKEY"; vl_shortid="$VL_SHORTID"
-    hy_domain="${HY_DOMAIN:-}"; target_host="${TARGET_HOST:-$SERVER_IP}"
+    hy_domain="${HY_DOMAIN:-}"
+    # target_host 只给 Caddy 订阅端点与证书用，绝不作为节点 server
+    target_host="${TARGET_HOST:-$server_ip}"
     hy_port="$HY_PORT"; hy_password="$HY_PASS"
     sub_port="$SUB_PORT"
     sub_token="$SUB_TOKEN"

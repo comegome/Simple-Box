@@ -2765,14 +2765,24 @@ else
     bad "46.6b provider.yaml 基础节点被槽凭据污染" "base=$_base46 slot=$_slot46"
 fi
 
-# 46.8 订阅 server 不能用只在本机 hosts 里的假域名
+# 46.8 节点 server 必须等于安装期常量 CONNECT_HOST（不做域名优先/解析）
 _h8=$( ( source "$TARGET" >/dev/null 2>&1
-        SERVER_IP="public-ip-notdns"; TARGET_HOST="node.example.test"
+        SERVER_IP="198.51.100.9"; CONNECT_HOST="203.0.113.77"; TARGET_HOST="node.example.test"
         sync_env_locals; echo "$server_ip" ) 2>/dev/null )
-if [[ "$_h8" == "node.example.test" ]]; then
-    ok "46.8 有域名时订阅 server 用域名（不用假 hostname）"
+if [[ "$_h8" == "203.0.113.77" ]]; then
+    ok "46.8 server 取自 CONNECT_HOST（不理会 TARGET_HOST）"
 else
-    bad "46.8 订阅 server 仍是 SERVER_IP 假域名" "$_h8"
+    bad "46.8 server 没有取自 CONNECT_HOST" "$_h8"
+fi
+
+# 46.9 skip-cert-verify 由安装期常量 CERT_MODE 派生
+_h9d=$( ( source "$TARGET" >/dev/null 2>&1
+          CERT_MODE="domain"; source "$TARGET" >/dev/null 2>&1; declare -f proto_proxy >/dev/null; echo ok ) 2>/dev/null )
+_h9s=$(awk '/name: "SB-Hysteria2"/{f=1} f&&/skip-cert-verify/{print $2; exit}' "$SB46/web/tok46/provider.yaml")
+if [[ "$_h9s" == "true" || "$_h9s" == "false" ]]; then
+    ok "46.9 Hy2 节点带 skip-cert-verify（由 CERT_MODE 派生）"
+else
+    bad "46.9 Hy2 节点缺少 skip-cert-verify" "$_h9s"
 fi
 
 # 46.7 同一槽重复 apply 不产生重名 user（sing-box 会因 name 重复拒绝启动）

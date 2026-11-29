@@ -1328,6 +1328,10 @@ node_port() {
 # 用法: emit_nodes <proto_proxy|proto_link> <输出文件>
 emit_nodes() {
     local cb="$1" out="$2" _p _port n _label
+    # 影子变量：下面按槽改 user_uuid / hy_password 时不能污染调用方，
+    # 否则同一份配置里第二次调用（provider.yaml / links.txt）会把基础节点
+    # 写成最后一个槽的凭据。
+    local user_uuid="${user_uuid:-}" hy_password="${hy_password:-}"
     for _p in $PROTOCOLS; do
         _port=$(node_port "$_p" direct)
         [[ -n "$_port" ]] || continue

@@ -2756,6 +2756,15 @@ else
     bad "46.6 槽 2 节点端口/uuid 不对" "$(tr '\n' ' ' <<<"$_sl46" | cut -c1-100)"
 fi
 
+# 46.6b 基础节点不得被槽凭据污染（provider.yaml 与 config.yaml 同源两次渲染）
+_base46=$(awk '/name: "SB-VLESS-Reality"/{f=1} f{print} f&&/client-fingerprint:/{exit}' "$SB46/web/tok46/provider.yaml" | grep -oP 'uuid: \K\S+')
+_slot46=$(awk '/name: "SB-VLESS-Reality-SL"/{f=1} f{print} f&&/client-fingerprint:/{exit}' "$SB46/web/tok46/provider.yaml" | grep -oP 'uuid: \K\S+')
+if [[ -n "$_base46" && -n "$_slot46" && "$_base46" != "$_slot46" && "$_base46" == "11111111-1111-1111-1111-111111111111" ]]; then
+    ok "46.6b provider.yaml 基础节点保持基础 uuid（未被槽污染）"
+else
+    bad "46.6b provider.yaml 基础节点被槽凭据污染" "base=$_base46 slot=$_slot46"
+fi
+
 # 46.7 同一槽重复 apply 不产生重名 user（sing-box 会因 name 重复拒绝启动）
 (
   CONF_FILE="$SB46/cfg.json"

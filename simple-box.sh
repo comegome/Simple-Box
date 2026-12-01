@@ -3427,10 +3427,11 @@ def pick(t):
 
 b = pick("hysteria2")
 if b:
-    for k, v in ((f"EXIT{sys.argv[2]}_SERVER", b.get("server", "")),
-                 (f"EXIT{sys.argv[2]}_PORT", b.get("port", "")),
-                 (f"EXIT{sys.argv[2]}_PASS", b.get("password", "")),
-                 (f"EXIT{sys.argv[2]}_SNI", b.get("sni") or b.get("server", ""))):
+    _slot = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else "1"
+    for k, v in ((f"EXIT{_slot}_SERVER", b.get("server", "")),
+                 (f"EXIT{_slot}_PORT", b.get("port", "")),
+                 (f"EXIT{_slot}_PASS", b.get("password", "")),
+                 (f"EXIT{_slot}_SNI", b.get("sni") or b.get("server", ""))):
         print(f"{k}\t{v}")
     sys.exit(0)
 sys.exit(1)

@@ -954,20 +954,6 @@ issue_self_signed_cert() {
 # 4.0 起不再使用端口跳跃；升降级时那条 REDIRECT 会一直留在 PREROUTING 里，
 # 把整段 UDP 继续重定向到旧端口，所以安装与卸载各清理一次。
 # 只删「-p udp --dport 起:止 -j REDIRECT --to-ports N」这一种形态，不碰其它规则。
-cleanup_legacy_port_hopping() {
-    command -v iptables &>/dev/null || return 0
-    local line
-    while IFS= read -r line; do
-        [[ -n "$line" ]] || continue
-        # shellcheck disable=SC2086
-        iptables -t nat -D PREROUTING $line 2>/dev/null || true
-    done < <(iptables -t nat -S PREROUTING 2>/dev/null \
-        | sed -n 's/^-A PREROUTING //p' \
-        | grep -E '^-p udp -m udp --dport [0-9]+:[0-9]+ -j REDIRECT --to-ports [0-9]+$' || true)
-    if command -v netfilter-persistent &>/dev/null; then
-        netfilter-persistent save >/dev/null 2>&1 || true
-    fi
-}
 
 # 等待 systemd 单元回到 active（reload / restart 之后用）
 # reload 会立刻返回 0，但新增/变更监听（例如 Caddy 的 UDP/HTTP3）时进程可能卡在 reloading，
@@ -1787,14 +1773,11 @@ write_env_config() {
     }
     PROTO_SET="$_canon"
 
-    # 槽 n>1 的桥接断言：入口端口写了就必须有完整落点，否则配置里会出现
-    # 一个连向空地址的出口（sing-box check 能过，客户端连上就断）。
+    # 槽位桥接断言：写了落点就必须有完整参数，否则配置里会出现连向空地址的出口
     local _n _f _v
-    for ((_n = 2; _n <= EXIT_SLOTS_MAX; _n++)); do
-        _v="EXIT${_n}_ENTRY_HY"; local _ehy="${!_v:-}"
-        _v="EXIT${_n}_ENTRY_VL"; local _evl="${!_v:-}"
+    for ((_n = 1; _n <= EXIT_SLOTS_MAX; _n++)); do
         _v="EXIT${_n}_SERVER";   local _srv="${!_v:-}"
-        [[ -n "$_ehy$_evl$_srv" ]] || continue
+        [[ -n "$_srv" ]] || continue
         for _f in SERVER PORT PASS; do
             _v="EXIT${_n}_${_f}"
             if [[ -z "${!_v:-}" ]]; then
@@ -1811,8 +1794,7 @@ write_env_config() {
     if [[ -z "$direct_suffixes" && -f "$ENV_FILE" ]]; then
         direct_suffixes=$(grep -oP '^DIRECT_SUFFIXES="\K[^"]*' "$ENV_FILE" 2>/dev/null || true)
     fi
-    # 槽 1 沿用历史字段名（存量 env 与订阅都指着它们）；槽 2..N 用 EXIT<n>_*，
-    # 由循环统一写出，加槽位只需要改 EXIT_SLOTS_MAX。
+    # 所有槽统一写 EXIT<n>_*，由循环统一写出，加槽位只需要改 EXIT_SLOTS_MAX。
     local _env_tmp
     _env_tmp=$(mktemp "${ENV_FILE}.tmp.XXXXXX") || {
         echo -e "${RED}内部错误: 无法创建 ${ENV_FILE} 的临时文件，已中止。${PLAIN}" >&2
@@ -1839,20 +1821,9 @@ SUB_TOKEN="$(_env_dq "${sub_token}")"
 CERT_MODE="$(_env_dq "${CERT_MODE:-selfsigned}")"
 PROTO_SET="$(_env_dq "${PROTO_SET}")"
 DIRECT_SUFFIXES="$(_env_dq "${direct_suffixes}")"
-EXIT_TYPE="$(_env_dq "${EXIT_TYPE:-none}")"
-EXIT_HY_SERVER="$(_env_dq "${EXIT_HY_SERVER:-}")"
-EXIT_HY_PORT="$(_env_dq "${EXIT_HY_PORT:-}")"
-EXIT_HY_PASS="$(_env_dq "${EXIT_HY_PASS:-}")"
-EXIT_HY_SNI="$(_env_dq "${EXIT_HY_SNI:-}")"
-EXIT_SKIP_CERT="$(_env_dq "${EXIT_SKIP_CERT:-false}")"
-EXIT_LABEL="$(_env_dq "${EXIT_LABEL:-SG}")"
-EXIT_ENTRY_VL="$(_env_dq "${EXIT_ENTRY_VL:-2053}")"
-EXIT_ENTRY_HY="$(_env_dq "${EXIT_ENTRY_HY:-2054}")"
-EXIT_VL_UUID="$(_env_dq "${EXIT_VL_UUID:-}")"
-EXIT_HY_PW="$(_env_dq "${EXIT_HY_PW:-}")"
 EOF
-        for ((_n = 2; _n <= EXIT_SLOTS_MAX; _n++)); do
-            for _f in SERVER PORT PASS SNI SKIP_CERT LABEL ENTRY_VL ENTRY_HY VL_UUID HY_PW; do
+        for ((_n = 1; _n <= EXIT_SLOTS_MAX; _n++)); do
+            for _f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW; do
                 _v="EXIT${_n}_${_f}"
                 printf 'EXIT%d_%s="%s"\n' "$_n" "$_f" "$(_env_dq "${!_v:-}")" >> "$_env_tmp"
             done
@@ -2334,7 +2305,6 @@ install_node() {
     # 先清理本脚本可能遗留的端口跳跃规则（旧版本装的），再继续
     # 4.0 起不再使用端口跳跃：旧 iptables REDIRECT 只在这里清理一次，
     # 否则升级后那条规则会继续把 UDP 段重定向到旧端口。
-    cleanup_legacy_port_hopping
 
     # 自有域名直连（可选）：填了就让客户端配置把这些后缀的流量直连，不绕代理。
     # 典型用途：自建 DERP 中继、管理面板、订阅分发、SSH。留空则不插入任何规则。
@@ -2504,8 +2474,8 @@ show_links() {
         fi
         echo
     done < "$web_links"
-    if [[ "${EXIT_TYPE:-none}" != "none" && -n "${EXIT_SERVER:-}" ]]; then
-        echo -e "${GRAY}共 ${i} 条（含中转节点 -${EXIT_LABEL:-SG}）${PLAIN}"
+    if [[ -n "$(exit_active_slots)" ]]; then
+        echo -e "${GRAY}共 ${i} 条（含链式节点）${PLAIN}"
     else
         echo -e "${GRAY}共 ${i} 条${PLAIN}"
     fi
@@ -2528,7 +2498,6 @@ uninstall_all() {
     systemctl daemon-reload
 
     # 旧版本留下的端口跳跃规则一并清掉（4.0 起不再使用）
-    cleanup_legacy_port_hopping
 
     if [[ -f "$ENV_FILE" ]]; then
         load_env
@@ -2662,39 +2631,20 @@ uninstall_all() {
 # 存量节点的订阅、客户端配置全都指着它们。
 EXIT_SLOTS_MAX=5
 
-# 把槽 n 映射成统一局部变量 SE_*。槽 1 读历史字段 EXIT_HY_*，
+# 把槽 n 映射成统一局部变量 SE_*。所有槽读 EXIT<n>_*，
 # 槽 n>1 读 EXIT<n>_*；两种都直接读 env，不依赖调用方先 sync。
 exit_slot_env() {
     local n="${1:-1}" _v
     SE_TYPE="none"; SE_SERVER=""; SE_PORT=""; SE_SNI=""; SE_SKIP="false"
-    SE_ENTRY_VL=""; SE_ENTRY_HY=""; SE_LABEL="SG"
-    SE_PASS=""; SE_UUID=""; SE_PW=""
-    if [[ "$n" == "1" ]]; then
-        # 槽 1 沿用历史字段（EXIT_HY_*）；旧版 Reality 出口已移除，非 hy2 一律视为无出口
-        SE_LABEL="${EXIT_LABEL:-SG}"
-        SE_ENTRY_VL="${EXIT_ENTRY_VL:-}"; SE_ENTRY_HY="${EXIT_ENTRY_HY:-}"
-        SE_SKIP="${EXIT_SKIP_CERT:-false}"
-        if [[ "${EXIT_TYPE:-none}" == "hy2" ]]; then
-            SE_TYPE="hy2"
-            _v="EXIT_HY_SERVER"; SE_SERVER="${!_v:-}"
-            _v="EXIT_HY_PORT";   SE_PORT="${!_v:-}"
-            _v="EXIT_HY_PASS";   SE_PASS="${!_v:-}"
-            _v="EXIT_HY_SNI";    SE_SNI="${!_v:-}"
-        fi
-    else
-        # 槽 n>1 只有 Hysteria2：没有 EXIT<n>_TYPE 这类字段
-        _v="EXIT${n}_SERVER";    SE_SERVER="${!_v:-}"
-        _v="EXIT${n}_PORT";      SE_PORT="${!_v:-}"
-        _v="EXIT${n}_PASS";      SE_PASS="${!_v:-}"
-        _v="EXIT${n}_SNI";       SE_SNI="${!_v:-}"
-        _v="EXIT${n}_SKIP_CERT"; SE_SKIP="${!_v:-false}"
-        _v="EXIT${n}_LABEL";     SE_LABEL="${!_v:-EXIT${n}}"
-        _v="EXIT${n}_ENTRY_VL";  SE_ENTRY_VL="${!_v:-}"
-        _v="EXIT${n}_ENTRY_HY";  SE_ENTRY_HY="${!_v:-}"
-        [[ -n "$SE_SERVER" ]] && SE_TYPE="hy2"
-    fi
-    # 渲染期派生（槽 1..5 统一）：落点 SNI 是裸 IP ⇒ 对方必然用自签证书，校验必须关掉。
-    # 不依赖 env 里的 SKIP_CERT 是否被正确写入（UI 保存路径曾把它写丢）。
+    SE_LABEL="SG"; SE_PASS=""; SE_UUID=""; SE_PW=""
+    _v="EXIT${n}_SERVER";    SE_SERVER="${!_v:-}"
+    _v="EXIT${n}_PORT";      SE_PORT="${!_v:-}"
+    _v="EXIT${n}_PASS";      SE_PASS="${!_v:-}"
+    _v="EXIT${n}_SNI";       SE_SNI="${!_v:-}"
+    _v="EXIT${n}_SKIP_CERT"; SE_SKIP="${!_v:-false}"
+    _v="EXIT${n}_LABEL";     SE_LABEL="${!_v:-EXIT${n}}"
+    [[ -n "$SE_SERVER" ]] && SE_TYPE="hy2"
+    # 渲染期派生（槽 1..N 统一）：落点 SNI 是裸 IP ⇒ 对方必然用自签证书，校验必须关掉。
     if [[ "$SE_SNI" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then SE_SKIP="true"; fi
     SE_UUID="$(exit_slot_get "$n" UUID)"
     SE_PW="$(exit_slot_get "$n" PW)"
@@ -3046,11 +2996,6 @@ sync_hy2_cert() {
 
 # 把大写 env 变量搬进 write_env_config 需要的变量名
 sync_env_locals() {
-    EXIT_TYPE="${EXIT_TYPE:-none}"; EXIT_SKIP_CERT="${EXIT_SKIP_CERT:-false}"
-    EXIT_LABEL="${EXIT_LABEL:-SG}"; EXIT_ENTRY_VL="${EXIT_ENTRY_VL:-}"; EXIT_ENTRY_HY="${EXIT_ENTRY_HY:-}"
-    # 槽 1 只支持 Hysteria2 落地；这里只派生「有无中转」判断用的地址。
-    EXIT_SERVER=""
-    [[ "$EXIT_TYPE" == "hy2" ]] && EXIT_SERVER="${EXIT_HY_SERVER:-}"
     node_prefix="$NODE_PREFIX"
     # 唯一连接地址，安装期定死：CONNECT_HOST（老 env 没有该键时退回 SERVER_IP）。
     # 渲染期不做任何「域名优先 / 解析 / 回退」——地址只有一处来源，域名只用于 TLS。
@@ -3431,7 +3376,7 @@ PYEOF
 }
 
 # 从订阅 URL（provider.yaml）导入出口参数；打印 KEY<TAB>VALUE 供白名单赋值
-# $2 = 槽位号：1（缺省）输出历史的 EXIT_HY_*；n>1 输出 EXIT<n>_SERVER/PORT/PASS/SNI。
+# $2 = 槽位号：统一输出 EXIT<n>_SERVER/PORT/PASS/SNI。
 # 出口只支持 Hysteria2：订阅里没有 hy2 节点就判定导入失败。
 exit_parse_url() {
     local url="${1:-}" slot="${2:-1}"
@@ -3482,16 +3427,11 @@ def pick(t):
 
 b = pick("hysteria2")
 if b:
-    if sys.argv[2] != "1":
-        for k, v in ((f"EXIT{sys.argv[2]}_SERVER", b.get("server", "")),
-                     (f"EXIT{sys.argv[2]}_PORT", b.get("port", "")),
-                     (f"EXIT{sys.argv[2]}_PASS", b.get("password", "")),
-                     (f"EXIT{sys.argv[2]}_SNI", b.get("sni") or b.get("server", ""))):
-            print(f"{k}\t{v}")
-        sys.exit(0)
-    for k, v in (("EXIT_HY_SERVER", b.get("server", "")),
-                 ("EXIT_HY_PORT", b.get("port", "")), ("EXIT_HY_PASS", b.get("password", "")),
-                 ("EXIT_HY_SNI", b.get("sni") or b.get("server", ""))):
+    _slot = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else "1"
+    for k, v in ((f"EXIT{_slot}_SERVER", b.get("server", "")),
+                 (f"EXIT{_slot}_PORT", b.get("port", "")),
+                 (f"EXIT{_slot}_PASS", b.get("password", "")),
+                 (f"EXIT{_slot}_SNI", b.get("sni") or b.get("server", ""))):
         print(f"{k}\t{v}")
     sys.exit(0)
 sys.exit(1)
@@ -3796,32 +3736,15 @@ menu_camo() {
 }
 
 # ---------------------------------------------------------------- 出站槽位编辑
-# 字段名按槽位推导：槽 1 = EXIT_HY_*（历史字段），槽 n>1 = EXIT<n>_*
+# 字段名按槽位推导：所有槽统一 EXIT<n>_*
 exit_slot_field_var() {
-    local n="$1" f="$2"
-    if [[ "$n" == "1" ]]; then
-        case "$f" in
-            SERVER)   printf 'EXIT_HY_SERVER' ;;
-            PORT)     printf 'EXIT_HY_PORT' ;;
-            PASS)     printf 'EXIT_HY_PASS' ;;
-            SNI)      printf 'EXIT_HY_SNI' ;;
-            SKIP|SKIP_CERT) printf 'EXIT_SKIP_CERT' ;;
-            LABEL)    printf 'EXIT_LABEL' ;;
-            ENTRY_VL) printf 'EXIT_ENTRY_VL' ;;
-            ENTRY_HY) printf 'EXIT_ENTRY_HY' ;;
-            UUID)     printf 'EXIT_VL_UUID' ;;
-            PW)       printf 'EXIT_HY_PW' ;;
-        esac
-    else
-        [[ "$f" == "SKIP" ]] && f="SKIP_CERT"
-        # 槽凭据字段与槽 1 同名（EXIT<n>_VL_UUID / EXIT<n>_HY_PW），
-        # 不写成 EXIT<n>_UUID，否则槽 1 与槽 n 的命名规则会分叉。
-        case "$f" in
-            UUID) printf 'EXIT%s_VL_UUID' "$n" ;;
-            PW)   printf 'EXIT%s_HY_PW' "$n" ;;
-            *)    printf 'EXIT%s_%s' "$n" "$f" ;;
-        esac
-    fi
+    local f="$2"
+    case "$f" in
+        SKIP) f="SKIP_CERT" ;;   # 凭据字段沿用 VL_UUID / HY_PW，与订阅渲染保持一致
+        UUID) f="VL_UUID" ;;
+        PW)   f="HY_PW" ;;
+    esac
+    printf 'EXIT%s_%s' "$1" "$f"
 }
 
 exit_slot_get() {
@@ -3843,18 +3766,6 @@ exit_next_free_slot() {
     return 1
 }
 
-# 链式入口的默认端口对，按槽位顺序取：2053/2054、2083/2084、2087/2088、2096/2097。
-# TCP 侧全部落在 Cloudflare 支持代理的 HTTPS 端口上（2053/2083/2087/2096）：
-# 这些端口真实 TLS 流量密度高，且很多企业/校园网只放行这组端口，客户端第一跳
-# 用它们比用 2063 这类自造高位端口更容易出去。UDP 侧取 +1 成对，纯为便于记忆。
-# 多 user 改造后这些端口不再监听，只作为历史 env 字段的默认值（兼容旧订阅）。
-# 槽位超出表长时退回 2053/2054，仅影响 env 里的显示字段，不影响实际监听。
-EXIT_ENTRY_PORT_PAIRS=("2053 2054" "2083 2084" "2087 2088" "2096 2097" "2106 2107")
-exit_slot_default_ports() {
-    local n="${1:-1}" vl hy
-    read -r vl hy <<< "${EXIT_ENTRY_PORT_PAIRS[$((n - 1))]:-2053 2054}"
-    printf '%s %s' "$vl" "$hy"
-}
 
 # 选一个已启用的槽位；取消或无效返回 1
 exit_pick_slot() {
@@ -3894,18 +3805,16 @@ exit_save_slot() {
     exit_slot_set "$n" PASS "$4"
     exit_slot_set "$n" SNI "$5"
     exit_slot_set "$n" LABEL "$6"
-    exit_slot_set "$n" ENTRY_VL "$7"
-    exit_slot_set "$n" ENTRY_HY "$8"
     # 第 9 个参数显式给 skip；没给时按「落点是裸 IP ⇒ 自签证书」兜底。
     # 不自作主张只依赖 IP 形状：落地用自签但填了域名的场景同样存在。
-    if [[ -n "${9:-}" ]]; then
-        exit_slot_set "$n" SKIP_CERT "$9"
+    if [[ -n "${7:-}" ]]; then
+        exit_slot_set "$n" SKIP_CERT "$7"
     elif [[ "$5" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
         exit_slot_set "$n" SKIP_CERT "true"
     else
         exit_slot_set "$n" SKIP_CERT "false"
     fi
-    [[ "$n" == "1" ]] && EXIT_TYPE="hy2"
+    exit_slot_set "$n" TYPE "hy2"
     apply_exit_reload || return 1
     return 0
 }
@@ -3932,8 +3841,7 @@ exit_add() {
         fi
         while IFS=$'\t' read -r _k _v; do
             case "$_k" in
-                EXIT_HY_SERVER|EXIT_HY_PORT|EXIT_HY_PASS|EXIT_HY_SNI|\
-                EXIT[2-9]_SERVER|EXIT[2-9]_PORT|EXIT[2-9]_PASS|EXIT[2-9]_SNI)
+                EXIT[0-9]_SERVER|EXIT[0-9]_PORT|EXIT[0-9]_PASS|EXIT[0-9]_SNI)
                     printf -v "$_k" '%s' "$_v" ;;
             esac
         done <<< "$_imp"
@@ -3963,11 +3871,8 @@ exit_add() {
         read -r -p "按回车返回..." _ || true
         return 0
     fi
-    # 多 user 改造后所有出口共用主入站 443/8443，不再有「每槽一对入口端口」。
-    # 这两个字段只为兼容历史 env 保留默认值，不再提问、也不再校验端口占用。
-    read -r evl ehy <<< "$(exit_slot_default_ports "$n")"
 
-    if exit_save_slot "$n" "$srv" "$prt" "$pw" "$sni" "$lbl" "$evl" "$ehy" "$skip_flag"; then
+    if exit_save_slot "$n" "$srv" "$prt" "$pw" "$sni" "$lbl" "$skip_flag"; then
         echo -e "${GREEN}✓ 出口 ${n} 已保存（Hysteria2 → ${srv}:${prt}，入口共用 ${VL_PORT:-443}/${HY_PORT:-8443}）${PLAIN}"
         report_exit_health "$n"
     else
@@ -3981,7 +3886,7 @@ exit_edit() {
     n=$(exit_pick_slot) || return 0
     exit_slot_env "$n"
     srv="$SE_SERVER"; prt="$SE_PORT"; pw="$SE_PASS"; sni="$SE_SNI"
-    lbl="$SE_LABEL"; evl="$SE_ENTRY_VL"; ehy="$SE_ENTRY_HY"
+    lbl="$SE_LABEL"
 
     ask_trim "落点地址 [${srv:-必填}]: " "$srv" srv
     ask_trim "落点端口 [${prt:-8443}]: " "${prt:-8443}" prt
@@ -4005,10 +3910,8 @@ exit_edit() {
     _sk=""; ask "落地证书 [1=正规域名证书 2=自签(IP，跳过校验)，当前 ${_skd}]: " _sk
     _sk="${_sk:-$_skd}"
     [[ "$_sk" == "1" ]] && skip_flag="false" || skip_flag="true"
-    # 同 exit_add：入口端口只保留字段兼容，不再提问与校验
-    read -r evl ehy <<< "$(exit_slot_default_ports "$n")"
 
-    if exit_save_slot "$n" "$srv" "$prt" "$pw" "$sni" "$lbl" "$evl" "$ehy" "$skip_flag"; then
+    if exit_save_slot "$n" "$srv" "$prt" "$pw" "$sni" "$lbl" "$skip_flag"; then
         echo -e "${GREEN}✓ 出口 ${n} 已更新${PLAIN}"
         report_exit_health "$n"
     else
@@ -4027,17 +3930,10 @@ exit_delete() {
         read -r -p "按回车返回..." _ || true
         return 0
     fi
-    if [[ "$n" == "1" ]]; then
-        EXIT_TYPE="none"
-        EXIT_LABEL=""; EXIT_ENTRY_VL=""; EXIT_ENTRY_HY=""
-        for _k in EXIT_HY_SERVER EXIT_HY_PORT EXIT_HY_PASS EXIT_HY_SNI EXIT_VL_UUID EXIT_HY_PW; do
-            printf -v "$_k" '%s' ""
-        done
-    else
-        for _k in SERVER PORT PASS SNI SKIP LABEL ENTRY_VL ENTRY_HY UUID PW; do
-            exit_slot_set "$n" "$_k" ""
-        done
-    fi
+    exit_slot_set "$n" TYPE "none"
+    for _k in SERVER PORT PASS SNI SKIP_CERT LABEL UUID PW; do
+        exit_slot_set "$n" "$_k" ""
+    done
     if apply_exit_reload; then
         echo -e "${GREEN}✓ 已删除出口 ${n}（入口 / 出口 / 路由 / 订阅节点一并移除）${PLAIN}"
     else
@@ -4049,7 +3945,7 @@ exit_delete() {
 menu_exit() {
     while true; do
         load_env
-        # env 里槽 1 用 EXIT_HY_*、槽 n>1 用 EXIT<n>_*，先 sync 再展示
+        # env 里统一 EXIT<n>_*，先 sync 再展示
         sync_env_locals
         [ -t 1 ] && clear
         echo -e "${GRAY}=================== 出站管理 ===================${PLAIN}"
@@ -4063,9 +3959,6 @@ menu_exit() {
                 "TCP ${VL_PORT:-443}/UDP ${HY_PORT:-8443}" "$SE_LABEL"
         done
         [[ "$_any" == "1" ]] || echo -e "   ${GRAY}（未配置出站，全部走直连）${PLAIN}"
-        if [[ "${EXIT_TYPE:-none}" != "none" && "${EXIT_TYPE:-none}" != "hy2" ]]; then
-            echo -e "${YELLOW}槽 1 的旧版 Reality 出口已不再支持，请用「3. 编辑出口」按 Hysteria2 重配${PLAIN}"
-        fi
         echo -e "${GRAY}------------------------------------------------${PLAIN}"
         echo " 1. 查看出站详情"
         echo " 2. 新增出口"

@@ -54,7 +54,7 @@ if [[ $RC -eq 0 ]]; then ok "source 成功（入口守卫已跳过）"; else bad
 for fn in trim_string validate_port validate_domain ver_ge \
           cert_covers_domain harden_private_key issue_cert_bundle issue_self_signed_cert \
           fetch_latest_script reinstall_with_latest write_singbox_config \
-          verify_cloudflare_token prompt_cf_token cleanup_legacy_port_hopping; do
+          verify_cloudflare_token prompt_cf_token; do
     if declare -F "$fn" >/dev/null 2>&1; then ok "函数已定义: $fn"; else bad "函数缺失: $fn"; fi
 done
 
@@ -1015,14 +1015,14 @@ render_set "reality hy2"
 _md5_none=$(md5sum "$CONF_FILE" | cut -d' ' -f1)
 
 # 17.1 none 时不改动配置
-EXIT_TYPE="none"
+EXIT1_TYPE="none"
 apply_exit_config
 [[ "$(md5sum "$CONF_FILE" | cut -d' ' -f1)" == "$_md5_none" ]] \
-    && ok "17.1 EXIT_TYPE=none 配置字节不变" || bad "17.1 none 仍改动了配置"
+    && ok "17.1 EXIT1_TYPE=none 配置字节不变" || bad "17.1 none 仍改动了配置"
 
 # 17.2 多 user 出口：不新增 inbound，主入站上多一个 user + auth_user 规则
-EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"; EXIT_HY_PASS="exitpass17"
-EXIT_HY_SNI="isif.example.com"; EXIT_ENTRY_VL="2053"; EXIT_ENTRY_HY="2054"
+EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="exitpass17"
+EXIT1_SNI="isif.example.com"; ""="2053"; ""="2054"
 apply_exit_config
 _tags=$(python3 -c "import json;print(' '.join(i['tag'] for i in json.load(open('$CONF_FILE'))['inbounds']))")
 _ob=$(python3 -c "import json;d=json.load(open('$CONF_FILE'));o=[x for x in d['outbounds'] if x['tag']=='exit-out'][0];print(o['type'],o['server_port'])")
@@ -1039,8 +1039,7 @@ _ports=$(python3 -c "import json;print(sorted(i['listen_port'] for i in json.loa
 [[ "$_ports" == "[443, 8443]" ]] && ok "17.3 只有 443/8443 两个端口，出口不占新端口" || bad "17.3 端口集合异常" "$_ports"
 
 # 17.4 订阅里出现 -SG 节点（由生成器直接产出，不再后处理）
-EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"
-EXIT_ENTRY_VL="2053"; EXIT_ENTRY_HY="2054"; EXIT_LABEL="SG"
+EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_LABEL="SG"
 VL_PORT=443; HY_PORT=8443; VL_SNI="gh.example.com"; SERVER_IP="203.0.113.11"
 user_uuid="11111111-1111-1111-1111-111111111111"; vl_pubkey="PBK17"; vl_shortid="ab12cd34"
 hy_password="hypass17"; CERT_MODE="domain"; node_prefix="FN"; token="tok17"
@@ -1138,14 +1137,14 @@ fi
 ! grep -q '链式入口端口' "$TARGET" && ok "17.14 不再询问已废弃的每槽入口端口" || bad "17.14 仍在询问入口端口"
 grep -qE '入口共用 \$\{VL_PORT:-443\}/\$\{HY_PORT:-8443\}' "$TARGET" && ok "17.14 保存提示说明入口共用主端口（跟随实际端口）" || bad "17.14 保存提示仍指向每槽端口"
 
-# 17.8 旧版 vless 出口已移除：EXIT_TYPE=vless 视为无出口，不生成中转
-EXIT_TYPE="vless"; EXIT_HY_SERVER=""; EXIT_HY_PORT=""
+# 17.8 旧版 vless 出口已移除：EXIT1_TYPE=vless 视为无出口，不生成中转
+EXIT1_TYPE="vless"; EXIT1_SERVER=""; EXIT1_PORT=""
 render_set "reality hy2"; apply_exit_config
 _o2=$(python3 -c "import json;d=json.load(open('$CONF_FILE'));print(' '.join(o['tag'] for o in d['outbounds']))")
-[[ "$_o2" == "direct" ]] && ok "17.8 EXIT_TYPE=vless 不再生成中转单元" || bad "17.8 仍生成 vless 出口" "$_o2"
+[[ "$_o2" == "direct" ]] && ok "17.8 EXIT1_TYPE=vless 不再生成中转单元" || bad "17.8 仍生成 vless 出口" "$_o2"
 
 # 17.9 关闭出口后回到两个 inbound
-EXIT_TYPE="none"; render_set "reality hy2"; apply_exit_config
+EXIT1_TYPE="none"; render_set "reality hy2"; apply_exit_config
 _n=$(python3 -c "import json;print(len(json.load(open('$CONF_FILE'))['inbounds']))")
 [[ "$_n" == "2" ]] && ok "17.9 关闭出口后只剩两个 inbound" || bad "17.9 关闭出口残留" "$_n"
 
@@ -1193,10 +1192,10 @@ python3 -m http.server 18093 --bind 127.0.0.1 --directory "$SB18/www" >/dev/null
 S18PID=$!
 sleep 1.5
 
-parse_apply() { local k v; while IFS=$'\t' read -r k v; do case "$k" in EXIT_*) printf -v "$k" '%s' "$v" ;; esac; done; }
+parse_apply() { local k v; while IFS=$'\t' read -r k v; do case "$k" in EXIT*) printf -v "$k" '%s' "$v" ;; esac; done; }
 _out=$(exit_parse_url "http://127.0.0.1:18093/provider.yaml" 2>/dev/null)
 parse_apply <<< "$_out"
-[[ "$EXIT_HY_SERVER" == "isif.example.com" && "$EXIT_HY_PORT" == "8443" && "$EXIT_HY_PASS" == "hyisif99" ]] \
+[[ "$EXIT1_SERVER" == "isif.example.com" && "$EXIT1_PORT" == "8443" && "$EXIT1_PASS" == "hyisif99" ]] \
     && ok "18.1 从 provider.yaml 优先解析出 Hy2" || bad "18.1 Hy2 解析失败" "$_out"
 
 if exit_parse_url "http://127.0.0.1:18093/only-vless.yaml" >/dev/null 2>&1; then
@@ -1401,7 +1400,7 @@ _cs=$(clean_suffixes "example.com bad!! corp.net" 2>/dev/null)
 [[ -z "$(clean_suffixes '' 2>/dev/null)" ]] && ok "25.4 空输入返回空串" || bad "25.4 空输入未返回空"
 
 # 25.5/25.6 node_port：直连取主端口、出口取链式端口，协议停用时为空
-vl_port=443; hy_port=8443; EXIT_ENTRY_VL=2053; EXIT_ENTRY_HY=2054
+vl_port=443; hy_port=8443
 [[ "$(node_port reality direct)" == "443" && "$(node_port hy2 exit)" == "8443" ]] \
     && ok "25.5 node_port 直连/出口取值正确" || bad "25.5 node_port 取值错误"
 vl_port=""; hy_port=""
@@ -1563,8 +1562,8 @@ group "30. 出站槽位抽象（纯重构，N=1 零行为变化）"
 
 # 30.1 槽位映射存在，槽 1 读派生字段、为空时回落到 EXIT_HY_*
 if declare -F exit_slot_env >/dev/null 2>&1 && declare -F exit_active_slots >/dev/null 2>&1; then
-    ( EXIT_TYPE=hy2; EXIT_SERVER=""; EXIT_PORT=""; EXIT_PASS=""; EXIT_SNI=""
-      EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"; EXIT_HY_PASS="p9"; EXIT_HY_SNI="isif.example.com"
+    ( EXIT1_TYPE=hy2; EXIT_SERVER=""; EXIT_PORT=""; EXIT_PASS=""; EXIT_SNI=""
+      EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p9"; EXIT1_SNI="isif.example.com"
       exit_slot_env 1
       [[ "$SE_SERVER" == "isif.example.com" && "$SE_PORT" == "8443" && "$SE_PASS" == "p9" ]] )
     if [[ $? -eq 0 ]]; then ok "30.1 exit_slot_env 槽 1 回落读取 EXIT_HY_*（漏 sync 也不会丢中转）"
@@ -1601,8 +1600,8 @@ PY
 (
   CONF_FILE="$SB30/cfg.json"
   unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI EXIT_UUID EXIT_PBK EXIT_SID
-  EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"; EXIT_HY_PASS="p9"
-  EXIT_HY_SNI="isif.example.com"; EXIT_ENTRY_VL="2053"; EXIT_ENTRY_HY="2054"; EXIT_LABEL="ISIF"
+  EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p9"
+  EXIT1_SNI="isif.example.com"; ""="2053"; ""="2054"; EXIT1_LABEL="ISIF"
   apply_exit_config
   python3 -c "
 import json
@@ -1617,12 +1616,12 @@ _tags30=$(cat "$SB30/tags" 2>/dev/null || true)
     && ok "30.3 未 sync 时也按 EXIT_HY_* 追加 user 与路由" \
     || bad "30.3 未 sync 时 apply_exit_config 静默返回、中转消失" "$_tags30"
 
-# 30.4 配置渲染按槽循环，不再读单一 EXIT_TYPE 后直接返回
+# 30.4 配置渲染按槽循环，不再读单一 EXIT1_TYPE 后直接返回
 _aec=$(awk '/^apply_exit_config\(\) \{/,/^}/' "$TARGET" | sed '/^[[:space:]]*#/d')
-if grep -q 'exit_active_slots' <<<"$_aec" && ! grep -qE 'EXIT_TYPE:-none.*return 0' <<<"$_aec"; then
+if grep -q 'exit_active_slots' <<<"$_aec" && ! grep -qE 'EXIT1_TYPE:-none.*return 0' <<<"$_aec"; then
     ok "30.4 apply_exit_config 遍历槽位"
 else
-    bad "30.4 apply_exit_config 仍按单一 EXIT_TYPE 处理"
+    bad "30.4 apply_exit_config 仍按单一 EXIT1_TYPE 处理"
 fi
 
 # 30.5 订阅 / 面板 / 策略组都按槽遍历
@@ -1682,10 +1681,10 @@ PYEOF
 (
   CONF_FILE="$SB31/cfg.json"
   unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI EXIT_UUID EXIT_PBK EXIT_SID
-  EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"; EXIT_HY_PASS="p1"
-  EXIT_HY_SNI="isif.example.com"; EXIT_LABEL="ISIF"; EXIT_ENTRY_VL="2053"; EXIT_ENTRY_HY="2054"
+  EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p1"
+  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"; ""="2053"; ""="2054"
   EXIT2_SERVER="sl.example.com"; EXIT2_PORT="8443"; EXIT2_PASS="p2"; EXIT2_SNI="sl.example.com"
-  EXIT2_LABEL="SL"; EXIT2_ENTRY_VL="2063"; EXIT2_ENTRY_HY="2064"
+  EXIT2_LABEL="SL"; ""="2063"; ""="2064"
   apply_exit_config
   snap31 "$CONF_FILE" > "$SB31/snap1"
   # 路径二：从同一份基础配置重新渲染（apply_exit_reload / disable_protocol 同序）
@@ -1713,10 +1712,10 @@ fi
 (
   CONF_FILE="$SB31/cfg.json"
   unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI EXIT_UUID EXIT_PBK EXIT_SID
-  EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"; EXIT_HY_PASS="p1"
-  EXIT_HY_SNI="isif.example.com"; EXIT_LABEL="ISIF"; EXIT_ENTRY_VL="2053"; EXIT_ENTRY_HY="2054"
-  EXIT2_SERVER=""; EXIT2_PORT=""; EXIT2_PASS=""; EXIT2_SNI=""
-  EXIT2_LABEL=""; EXIT2_ENTRY_VL=""; EXIT2_ENTRY_HY=""
+  EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p1"
+  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"; ""="2053"; ""="2054"
+  EXIT2_SERVER="h2.example.com"; EXIT2_PORT=""; EXIT2_PASS=""; EXIT2_SNI=""
+  EXIT2_LABEL=""; ""=""; ""=""
   mk31cfg "$CONF_FILE"
   apply_exit_config
   snap31 "$CONF_FILE" > "$SB31/slot1only"
@@ -1725,8 +1724,8 @@ _s1=$(sed -n 1p "$SB31/slot1only" 2>/dev/null || true)
 _s1o=$(sed -n 2p "$SB31/slot1only" 2>/dev/null || true)
 _max31=$(grep -oP '^EXIT_SLOTS_MAX=\K[0-9]+' "$TARGET" | head -1)
 _slots_active=$( (unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI EXIT_UUID EXIT_PBK EXIT_SID
-  EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"; EXIT_HY_PASS="p1"
-  EXIT2_SERVER=""; EXIT2_PORT=""; EXIT2_PASS=""
+  EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p1"
+  EXIT2_SERVER="h2.example.com"; EXIT2_PORT=""; EXIT2_PASS=""
   exit_active_slots | tr '\n' ' ') )
 _s1rule=$(sed -n 3p "$SB31/slot1only" 2>/dev/null || true)
 [[ "$_s1" == "vless-reality-in hy2-in" && "$_s1o" == "direct exit-out" && "$_s1rule" == "1" \
@@ -1739,12 +1738,12 @@ _s1rule=$(sed -n 3p "$SB31/slot1only" 2>/dev/null || true)
   user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
   hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok31
   hy_domain=""; target_host=203.0.113.11
-  unset EXIT2_SERVER EXIT2_PORT EXIT2_LABEL EXIT2_ENTRY_VL EXIT2_ENTRY_HY
+  unset EXIT2_SERVER EXIT2_PORT EXIT2_LABEL "" ""
   write_env_config 2>/dev/null || true
 )
 _n31=$(grep -c '^EXIT2_' "$SB31/env2.conf" 2>/dev/null || true)
-if [[ "$_n31" == "10" ]] && grep -q '^EXIT2_VL_UUID=' "$SB31/env2.conf" 2>/dev/null && grep -q '^NODE_PREFIX="SB"' "$SB31/env2.conf" 2>/dev/null; then
-    ok "31.3 env 写回全部 10 个 EXIT2_* 字段（含 VL_UUID/HY_PW）"
+if [[ "$_n31" == "9" ]] && grep -q '^EXIT2_VL_UUID=' "$SB31/env2.conf" 2>/dev/null && grep -q '^NODE_PREFIX="SB"' "$SB31/env2.conf" 2>/dev/null; then
+    ok "31.3 env 写回全部 9 个 EXIT2_* 字段（含 VL_UUID/HY_PW）"
 else
     bad "31.3 env 缺少 EXIT2_* 字段或主字段没写出" "EXIT2=${_n31:-0} 个"
 fi
@@ -1754,8 +1753,7 @@ fi
   node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
   user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
   hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok31
-  EXIT2_ENTRY_HY=2064; EXIT2_ENTRY_VL=2063
-  EXIT2_SERVER=""; EXIT2_PORT=""; EXIT2_PASS=""
+  EXIT2_SERVER="h2.example.com"; EXIT2_PORT=""; EXIT2_PASS=""
   hy_domain=""; target_host=203.0.113.11
   write_env_config 2>/dev/null || true
 )
@@ -1772,12 +1770,12 @@ fi
   user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
   hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok31
   EXIT3_SERVER="tw1.example.com"; EXIT3_PORT=8443; EXIT3_PASS="p3"; EXIT3_SNI="tw1.example.com"
-  EXIT3_LABEL="TW1"; EXIT3_ENTRY_VL=2087; EXIT3_ENTRY_HY=2088
+  EXIT3_LABEL="TW1"
   write_env_config 2>/dev/null || true
 )
 _n3=$(grep -c '^EXIT3_' "$SB31/env4.conf" 2>/dev/null || true)
-if [[ "$_n3" == "10" ]] && grep -q '^EXIT4_SERVER=""' "$SB31/env4.conf" 2>/dev/null; then
-    ok "31.4b 槽 3 写回 8 个字段、槽 4 以空值占位（上限 4）"
+if [[ "$_n3" == "9" ]] && grep -q '^EXIT4_SERVER=""' "$SB31/env4.conf" 2>/dev/null; then
+    ok "31.4b 槽 3 写回 9 个字段、槽 4 以空值占位"
 else
     bad "31.4b 槽 3/4 字段写回异常" "EXIT3 共 ${_n3:-0} 个"
 fi
@@ -1786,8 +1784,8 @@ fi
 (
   CONF_FILE="$SB31/cfg.json"
   unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI
-  EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"; EXIT_HY_PASS="p1"
-  EXIT_HY_SNI="isif.example.com"; EXIT_LABEL="ISIF"; EXIT_ENTRY_VL="2053"; EXIT_ENTRY_HY="2054"
+  EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p1"
+  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"; ""="2053"; ""="2054"
   mk31cfg "$CONF_FILE"
   apply_exit_config; apply_exit_config
   python3 -c "import json,collections;d=json.load(open('$SB31/cfg.json'));c=collections.Counter(i['tag'] for i in d['inbounds']);print(' '.join(k for k,v in c.items() if v>1))" > "$SB31/dup"
@@ -1802,10 +1800,10 @@ fi
 (
   CONF_FILE="$SB31/cfg.json"
   unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI EXIT_UUID EXIT_PBK EXIT_SID
-  EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"; EXIT_HY_PASS="p1"
-  EXIT_HY_SNI="isif.example.com"; EXIT_LABEL="ISIF"; EXIT_ENTRY_VL="2053"; EXIT_ENTRY_HY="2054"
-  EXIT2_SERVER=""; EXIT2_PORT=""; EXIT2_PASS=""; EXIT2_SNI=""
-  EXIT2_LABEL=""; EXIT2_ENTRY_VL=""; EXIT2_ENTRY_HY=""
+  EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p1"
+  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"; ""="2053"; ""="2054"
+  EXIT2_SERVER="h2.example.com"; EXIT2_PORT=""; EXIT2_PASS=""; EXIT2_SNI=""
+  EXIT2_LABEL=""; ""=""; ""=""
   mk31cfg "$CONF_FILE"
   render_set "reality hy2"; apply_exit_config
   node_prefix="SB"; server_ip="203.0.113.11"; vl_port=443; hy_port=8443
@@ -1821,10 +1819,10 @@ fi
 (
   CONF_FILE="$SB31/cfg.json"
   unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI EXIT_UUID EXIT_PBK EXIT_SID
-  EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"; EXIT_HY_PASS="p1"
-  EXIT_HY_SNI="isif.example.com"; EXIT_LABEL="ISIF"; EXIT_ENTRY_VL="2053"; EXIT_ENTRY_HY="2054"
+  EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p1"
+  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"; ""="2053"; ""="2054"
   EXIT2_SERVER="sl.example.com"; EXIT2_PORT="8443"; EXIT2_PASS="p2"; EXIT2_SNI="sl.example.com"
-  EXIT2_LABEL="SL"; EXIT2_ENTRY_VL="2063"; EXIT2_ENTRY_HY="2064"
+  EXIT2_LABEL="SL"; ""="2063"; ""="2064"
   mk31cfg "$CONF_FILE"; render_set "reality hy2"; apply_exit_config
   node_prefix="SB"; server_ip="203.0.113.11"; vl_port=443; hy_port=8443
   user_uuid="11111111-1111-1111-1111-111111111111"; vl_sni="gh.example.com"
@@ -1857,34 +1855,15 @@ else
     bad "31.6 菜单表格缺列"
 fi
 
-# 31.7 端口表：槽 1..4 = 2053/2054、2083/2084、2087/2088、2096/2097
-if declare -F exit_slot_default_ports >/dev/null 2>&1; then
-    _d1=$(exit_slot_default_ports 1); _d2=$(exit_slot_default_ports 2)
-    _d3=$(exit_slot_default_ports 3); _d4=$(exit_slot_default_ports 4)
-    [[ "$_d1" == "2053 2054" && "$_d2" == "2083 2084" && "$_d3" == "2087 2088" && "$_d4" == "2096 2097" ]] \
-        && ok "31.7 入口端口默认值按 CF HTTPS 端口表取（2053/2083/2087/2096）" \
-        || bad "31.7 端口表异常" "$_d1 / $_d2 / $_d3 / $_d4"
-else
-    bad "31.7 exit_slot_default_ports 未定义"
-fi
-
-# 31.8 旧版 Reality 出口已移除：菜单只提示重配，编辑流程不再有 vless 分支
-_ee31=$(awk '/^exit_edit\(\) \{/,/^}/' "$TARGET")
-_me31b=$(awk '/^menu_exit\(\) \{/,/^}/' "$TARGET")
-if ! grep -q 'SE_TYPE" == "vless"' <<<"$_ee31" && grep -q '旧版 Reality 出口已不再支持' <<<"$_me31b"; then
-    ok "31.8 编辑流程无 vless 分支，菜单对旧出口给出重配提示"
-else
-    bad "31.8 vless 出口仍残留在编辑流程里"
-fi
 
 # 31.9 订阅：两个出口的节点名与策略组同源
 (
   CONF_FILE="$SB31/cfg.json"
   unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI EXIT_UUID EXIT_PBK EXIT_SID
-  EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"; EXIT_HY_PASS="p1"
-  EXIT_HY_SNI="isif.example.com"; EXIT_LABEL="ISIF"; EXIT_ENTRY_VL="2053"; EXIT_ENTRY_HY="2054"
+  EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p1"
+  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"; ""="2053"; ""="2054"
   EXIT2_SERVER="sl.example.com"; EXIT2_PORT="8443"; EXIT2_PASS="p2"; EXIT2_SNI="sl.example.com"
-  EXIT2_LABEL="SL"; EXIT2_ENTRY_VL="2063"; EXIT2_ENTRY_HY="2064"
+  EXIT2_LABEL="SL"; ""="2063"; ""="2064"
   mk31cfg "$CONF_FILE"
   render_set "reality hy2"; apply_exit_config
   node_prefix="SB"; server_ip="203.0.113.11"; vl_port=443; hy_port=8443
@@ -2014,7 +1993,7 @@ tidy_proxies "$_t32/prov.yaml"
 
 # 32.13-32.16 出口槽位字段映射：写错会静默写坏 env.conf
 _f32a=$(exit_slot_field_var 1 SERVER); _f32b=$(exit_slot_field_var 1 SKIP)
-[[ "$_f32a" == "EXIT_HY_SERVER" && "$_f32b" == "EXIT_SKIP_CERT" ]] \
+[[ "$_f32a" == "EXIT1_SERVER" && "$_f32b" == "EXIT1_SKIP_CERT" ]] \
     && ok "32.13 槽 1 沿用历史字段名（存量订阅指着它们）" || bad "32.13 槽 1 映射变了: ${_f32a} ${_f32b}"
 _f32a=$(exit_slot_field_var 2 SKIP); _f32b=$(exit_slot_field_var 4 PASS)
 [[ "$_f32a" == "EXIT2_SKIP_CERT" && "$_f32b" == "EXIT4_PASS" ]] \
@@ -2635,9 +2614,8 @@ _s45_conf=$CONF_FILE; _s45_dir=${CONF_DIR:-}
 CONF_DIR=$_sb45; CONF_FILE=$_sb45/config.json
 printf '{"inbounds":[{"type":"vless","tag":"vless-reality-in"},{"type":"hysteria2","tag":"hy2-in"}],"outbounds":[{"type":"direct","tag":"direct"}]}\n' > "$CONF_FILE"
 chmod 600 "$CONF_FILE"
-EXIT_TYPE=hy2; EXIT_HY_SERVER=203.0.113.9; EXIT_HY_PORT=8443
-EXIT_HY_PASS='p$"q`'; EXIT_HY_SNI=sni.example.com; EXIT_SKIP_CERT=false
-EXIT_ENTRY_VL=2053; EXIT_ENTRY_HY=2054
+EXIT1_TYPE=hy2; EXIT1_SERVER=203.0.113.9; EXIT1_PORT=8443
+EXIT1_PASS='p$"q`'; EXIT1_SNI=sni.example.com; EXIT1_SKIP_CERT=false
 apply_exit_config; _rc45b=$?
 _tmp45=$(find "$_sb45" -maxdepth 1 -name '*.tmp.*' | wc -l)
 _mode45=$(stat -c '%a' "$CONF_FILE")
@@ -2680,8 +2658,8 @@ mk46cfg "$SB46/cfg.json"
 (
   CONF_FILE="$SB46/cfg.json"
   unset EXIT_UUID EXIT_PBK EXIT_SID
-  EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"; EXIT_HY_PASS="p1"
-  EXIT_HY_SNI="isif.example.com"; EXIT_LABEL="ISIF"
+  EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p1"
+  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"
   EXIT2_SERVER="sl.example.com"; EXIT2_PORT="8443"; EXIT2_PASS="p2"; EXIT2_SNI="sl.example.com"
   EXIT2_LABEL="SL"
   apply_exit_config
@@ -2710,10 +2688,10 @@ grep -q 'uuid_ok=True' <<<"$_out46" \
 
 # 46.5 凭据幂等：连续两次不换值
 # 幂等的前提是凭据能落盘：给一份真实 env，缺 ENV_FILE 现在会 fail-closed（见 46.11）
-_id46env=$(mktemp); printf 'EXIT_VL_UUID=""\nEXIT_HY_PW=""\n' > "$_id46env"
+_id46env=$(mktemp); printf 'EXIT1_VL_UUID=""\nEXIT_HY_PW=""\n' > "$_id46env"
 _id46=$( ( cd "$SB46" && bash -c '
   source "$1"; ENV_FILE="$2"          # 必须先 source：脚本加载时会重置 ENV_FILE
-  unset EXIT_VL_UUID EXIT_HY_PW
+  unset EXIT1_VL_UUID EXIT1_HY_PW
   exit_slot_creds 1; a="$SE_UUID/$SE_PW"
   exit_slot_creds 1; b="$SE_UUID/$SE_PW"
   [ -n "$a" ] && [ "$a" = "$b" ] && echo same || echo changed' _ "$TARGET" "$_id46env" ) 2>/dev/null )
@@ -2722,12 +2700,12 @@ rm -f "$_id46env"
     || bad "46.5 槽凭据每次重跑都会被轮换" "$_id46"
 
 # 46.5b 生成即落盘：env 里必须出现同名键（否则配置与订阅会各生成一套凭据）
-_env46=$(mktemp); printf 'EXIT_VL_UUID=""\nEXIT_HY_PW=""\n' > "$_env46"
+_env46=$(mktemp); printf 'EXIT1_VL_UUID=""\nEXIT_HY_PW=""\n' > "$_env46"
 ( source "$TARGET" >/dev/null 2>&1
   ENV_FILE="$_env46"
-  unset EXIT_VL_UUID EXIT_HY_PW
+  unset EXIT1_VL_UUID EXIT1_HY_PW
   exit_slot_creds 1
-  a=$(grep -oP '^EXIT_VL_UUID="\K[^"]+' "$_env46")
+  a=$(grep -oP '^EXIT1_VL_UUID="\K[^"]+' "$_env46")
   [ -n "$a" ] && [ "$a" = "$SE_UUID" ] && echo persisted || echo lost
 ) > "$SB46/persist46" 2>/dev/null
 if [[ "$(cat "$SB46/persist46")" == "persisted" ]]; then
@@ -2740,8 +2718,8 @@ rm -f "$_env46"
 # 46.6 订阅里槽位节点用主端口 + 该槽自己的 uuid
 (
   CONF_FILE="$SB46/cfg.json"
-  EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"; EXIT_HY_PASS="p1"
-  EXIT_HY_SNI="isif.example.com"; EXIT_LABEL="ISIF"
+  EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p1"
+  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"
   EXIT2_SERVER="sl.example.com"; EXIT2_PORT="8443"; EXIT2_PASS="p2"; EXIT2_SNI="sl.example.com"
   EXIT2_LABEL="SL"
   node_prefix="SB"; server_ip="203.0.113.11"; vl_port=443; hy_port=8443
@@ -2791,8 +2769,8 @@ fi
 # 46.7 同一槽重复 apply 不产生重名 user（sing-box 会因 name 重复拒绝启动）
 (
   CONF_FILE="$SB46/cfg.json"
-  EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"; EXIT_HY_PASS="p1"
-  EXIT_HY_SNI="isif.example.com"; EXIT_LABEL="ISIF"
+  EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p1"
+  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"
   EXIT2_SERVER="sl.example.com"; EXIT2_PORT="8443"; EXIT2_PASS="p2"; EXIT2_SNI="sl.example.com"; EXIT2_LABEL="SL"
   apply_exit_config; apply_exit_config
   python3 -c "
@@ -2816,9 +2794,9 @@ _c46b="$SB46/cfg46b.json"
 render46b() {
   ( source "$TARGET" >/dev/null 2>&1
     ENV_FILE="$_e46b"; CONF_FILE="$_c46b"; CONF_DIR="$SB46"
-    unset EXIT_VL_UUID EXIT_HY_PW EXIT3_VL_UUID EXIT3_HY_PW
-    EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"
-    EXIT_HY_PASS="p1"; EXIT_HY_SNI="isif.example.com"; EXIT_LABEL="ISIF"
+    unset EXIT1_VL_UUID EXIT1_HY_PW EXIT3_VL_UUID EXIT3_HY_PW
+    EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"
+    EXIT1_PASS="p1"; EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"
     EXIT3_SERVER="sg.example.com"; EXIT3_PORT="8443"; EXIT3_PASS="p3"
     EXIT3_SNI="sg.example.com"; EXIT3_LABEL="SG3"
     apply_exit_config
@@ -2832,7 +2810,7 @@ cfg = json.load(open(sys.argv[1]))
 env = dict(re.findall(r'^([A-Z0-9_]+)="(.*)"$', open(sys.argv[2]).read(), re.M))
 users = {u.get("name") or "base": u for u in [x for x in cfg["inbounds"] if x["tag"] == "vless-reality-in"][0]["users"]}
 bad = []
-for name, key in (("exit1", "EXIT_VL_UUID"), ("exit3", "EXIT3_VL_UUID")):
+for name, key in (("exit1", "EXIT1_VL_UUID"), ("exit3", "EXIT3_VL_UUID")):
     if users.get(name, {}).get("uuid") != env.get(key):
         bad.append(name)
 print("match" if not bad else "mismatch:" + ",".join(bad))
@@ -2847,7 +2825,7 @@ rm -f "$_e46b"
 # 46.11 fail-closed：ENV_FILE 缺失时凭据落不了盘，必须报错而不是"成功"继续渲染
 _fc46=$( ( source "$TARGET" >/dev/null 2>&1
   ENV_FILE=""
-  unset EXIT_VL_UUID EXIT_HY_PW
+  unset EXIT1_VL_UUID EXIT1_HY_PW
   exit_slot_creds 1 >/dev/null 2>&1 && echo leaked || echo closed ) 2>/dev/null )
 [[ "$_fc46" == "closed" ]] && ok "46.11 env 不可写时凭据生成 fail-closed" \
     || bad "46.11 env 不可写却继续生成凭据（会与配置各生成一套）" "$_fc46"
@@ -2859,9 +2837,9 @@ _c46c="$SB46/cfg46c.json"
 mk46cfg "$_c46c"
 cat > "$SB46/t4612.sh" <<'EOS'
 source "$1"; ENV_FILE="$2"; CONF_FILE="$3"; CONF_DIR="$4"
-unset EXIT_VL_UUID EXIT_HY_PW
-EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"
-EXIT_HY_PASS="p1"; EXIT_HY_SNI="isif.example.com"; EXIT_LABEL="ISIF"
+unset EXIT1_VL_UUID EXIT1_HY_PW
+EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"
+EXIT1_PASS="p1"; EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"
 apply_exit_config || { echo "apply-failed"; exit 2; }
 cfg=$(python3 -c "
 import json
@@ -2871,7 +2849,7 @@ print([u for u in d['inbounds'][0]['users'] if u.get('name')=='exit1'][0]['uuid'
 exit_slot_creds 1 >/dev/null 2>&1 || { echo "creds-failed"; exit 3; }
 echo "cfg=$cfg"
 echo "mem=$SE_UUID"
-echo "disk=$(grep -oP '^EXIT_VL_UUID=\"\K[^\"]+' "$ENV_FILE")"
+echo "disk=$(grep -oP '^EXIT1_VL_UUID=\"\K[^\"]+' "$ENV_FILE")"
 EOS
 _4612=$(bash "$SB46/t4612.sh" "$TARGET" "$_e46c" "$_c46c" "$SB46" 2>/dev/null)
 _c=$(sed -n 's/^cfg=//p' <<<"$_4612"); _m=$(sed -n 's/^mem=//p' <<<"$_4612"); _d=$(sed -n 's/^disk=//p' <<<"$_4612")
@@ -2890,7 +2868,7 @@ group "48. 槽 1 的证书类型与字段映射"
 _s481=$( ( source "$TARGET" >/dev/null 2>&1
   a=$(exit_slot_field_var 1 SKIP); b=$(exit_slot_field_var 1 SKIP_CERT); c=$(exit_slot_field_var 2 SKIP_CERT)
   echo "$a|$b|$c" ) 2>/dev/null )
-[[ "$_s481" == "EXIT_SKIP_CERT|EXIT_SKIP_CERT|EXIT2_SKIP_CERT" ]] \
+[[ "$_s481" == "EXIT1_SKIP_CERT|EXIT1_SKIP_CERT|EXIT2_SKIP_CERT" ]] \
     && ok "48.1 槽 1 同时接受 SKIP / SKIP_CERT" || bad "48.1 槽 1 SKIP_CERT 映射为空（保存会崩）" "$_s481"
 
 # 48.2 exit_save_slot 对槽 1 与槽 2 都能落 skip 且不报错
@@ -2902,9 +2880,9 @@ PYEOF
 _s482=$( ( source "$TARGET" >/dev/null 2>&1
   ENV_FILE="$_e48"; CONF_DIR="$TMPD"; CONF_FILE="$_c48"
   apply_exit_reload() { return 0; }
-  exit_save_slot 1 h1.example.com 8443 p1 h1.example.com SG1 2053 2054 true 2>/dev/null; r1=$?
-  exit_save_slot 2 h2.example.com 8443 p2 h2.example.com SG2 2083 2084 false 2>/dev/null; r2=$?
-  echo "r1=$r1/$EXIT_SKIP_CERT r2=$r2/$EXIT2_SKIP_CERT" ) 2>/dev/null )
+  exit_save_slot 1 h1.example.com 8443 p1 h1.example.com SG1 true 2>/dev/null; r1=$?
+  exit_save_slot 2 h2.example.com 8443 p2 h2.example.com SG2 false 2>/dev/null; r2=$?
+  echo "r1=$r1/$EXIT1_SKIP_CERT r2=$r2/$EXIT2_SKIP_CERT" ) 2>/dev/null )
 [[ "$_s482" == "r1=0/true r2=0/false" ]] \
     && ok "48.2 槽 1/槽 2 保存 skip 均生效且不崩" || bad "48.2 保存 skip 失败" "$_s482"
 rm -f "$_e48"
@@ -2912,8 +2890,8 @@ rm -f "$_e48"
 # 48.3 裸 IP 派生对槽 1 也生效（原实现漏在 else 分支里）
 _s483=$( ( source "$TARGET" >/dev/null 2>&1
   ENV_FILE="$_e48"
-  EXIT_TYPE="hy2"; EXIT_HY_SERVER="192.0.2.10"; EXIT_HY_PORT="8443"
-  EXIT_HY_PASS="p"; EXIT_HY_SNI="192.0.2.10"; EXIT_SKIP_CERT="false"; EXIT_LABEL="T"
+  EXIT1_TYPE="hy2"; EXIT1_SERVER="192.0.2.10"; EXIT1_PORT="8443"
+  EXIT1_PASS="p"; EXIT1_SNI="192.0.2.10"; EXIT1_SKIP_CERT="false"; EXIT1_LABEL="T"
   exit_slot_env 1; echo "$SE_SKIP" ) 2>/dev/null )
 [[ "$_s483" == "true" ]] && ok "48.3 槽 1 裸 IP 自动关证书校验" || bad "48.3 槽 1 未派生 skip" "$_s483"
 

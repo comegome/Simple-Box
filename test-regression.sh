@@ -1135,8 +1135,8 @@ else
 fi
 
 # 17.14 四个端口都可设置：直连走协议参数，链式走出口设置
-grep -q '链式入口端口 · Reality' "$TARGET" && ok "17.14 链式入口端口可设置" || bad "17.14 未提供入口端口设置"
-grep -q '不能与直连' "$TARGET" && ok "17.14 端口冲突有校验" || bad "17.14 端口冲突无校验"
+! grep -q '链式入口端口' "$TARGET" && ok "17.14 不再询问已废弃的每槽入口端口" || bad "17.14 仍在询问入口端口"
+grep -q '入口共用 443/8443' "$TARGET" && ok "17.14 保存提示说明入口共用主端口" || bad "17.14 保存提示仍指向每槽端口"
 
 # 17.8 旧版 vless 出口已移除：EXIT_TYPE=vless 视为无出口，不生成中转
 EXIT_TYPE="vless"; EXIT_HY_SERVER=""; EXIT_HY_PORT=""
@@ -2025,13 +2025,11 @@ exit_slot_set 3 SERVER ""
 [[ -z "${EXIT3_SERVER:-}" ]] && ok "32.16 set 空值可清字段" || bad "32.16 清空失败: ${EXIT3_SERVER:-}"
 unset EXIT3_LABEL EXIT3_SERVER EXIT3_PORT
 
-# 32.17-32.20 exit_entry_ports_ok：相同端口 / 撞直连 / 撞订阅 / 合法
-_o_vl="${VL_PORT:-}"; _o_hy="${HY_PORT:-}"; _o_sp="${SUB_PORT:-}"
-VL_PORT=443; HY_PORT=8443; SUB_PORT=8444
-exit_entry_ports_ok 1 39181 39181 >/dev/null 2>&1 && bad "32.17 两个入口端口相同未拦" || ok "32.17 两端口相同被拒"
-exit_entry_ports_ok 1 443 39182 >/dev/null 2>&1 && bad "32.18 入口端口撞 VL_PORT 未拦" || ok "32.18 撞直连端口被拒"
-exit_entry_ports_ok 1 39181 8444 >/dev/null 2>&1 && bad "32.19 入口端口撞 SUB_PORT 未拦" || ok "32.19 撞订阅端口被拒"
-exit_entry_ports_ok 1 39181 39182 >/dev/null 2>&1 && ok "32.20 合法端口组合通过" || bad "32.20 合法组合被误拒"
+# 32.17-32.20 每槽入口端口校验已随「多 user 共用主入站」废弃：函数不该再存在
+declare -F exit_entry_ports_ok >/dev/null 2>&1 && bad "32.17 exit_entry_ports_ok 仍在（已无调用方）" || ok "32.17 每槽入口端口校验已移除"
+grep -q 'exit_entry_ports_ok' "$TARGET" && bad "32.18 仍残留 exit_entry_ports_ok 引用" || ok "32.18 无残留引用"
+grep -q 'EXIT_ENTRY_PORT_PAIRS' "$TARGET" && ok "32.19 端口对表保留（仅作 env 兼容默认值）" || bad "32.19 兼容默认值丢失"
+grep -q 'entry_ports' "$TARGET" && bad "32.20 仍有入口端口相关死代码" || ok "32.20 无入口端口死代码"
 VL_PORT="${_o_vl:-443}"; HY_PORT="${_o_hy:-8443}"; SUB_PORT="${_o_sp:-8444}"
 
 # 32.21 / 32.22 随证书降级路径删除：4.1 起证书申请失败直接中止安装，
@@ -2884,6 +2882,38 @@ fi
 rm -f "$_e46c"
 
 rm -rf "$SB46"
+
+group "47. 出口删除与入口端口残留"
+
+# 47.1 删除出口必须把凭据一起清空，否则同槽新建会静默沿用旧 UUID/密码
+_e47=$(mktemp); printf 'VL_UUID="11111111-1111-1111-1111-111111111111"\n' > "$_e47"
+_r47=$( ( source "$TARGET" >/dev/null 2>&1
+  ENV_FILE="$_e47"; CONF_DIR="$TMPD"
+  EXIT2_SERVER="sl.example.com"; EXIT2_PORT="8443"; EXIT2_PASS="p2"; EXIT2_SNI="sl.example.com"
+  EXIT2_LABEL="SL"; EXIT2_VL_UUID="deadbeef-0000-0000-0000-000000000001"; EXIT2_HY_PW="deadbeefpw"
+  exit_pick_slot() { echo 2; }
+  apply_exit_reload() { return 0; }
+  exit_delete <<< "y" >/dev/null 2>&1
+  echo "srv=$(exit_slot_get 2 SERVER)|uuid=$(exit_slot_get 2 UUID)|pw=$(exit_slot_get 2 PW)"
+) 2>/dev/null )
+[[ "$_r47" == "srv=|uuid=|pw=" ]] && ok "47.1 删除出口同时清空落点与凭据" \
+    || bad "47.1 删除后凭据残留（同槽新建会沿用旧 UUID/密码）" "$_r47"
+rm -f "$_e47"
+
+# 47.2 新增/编辑出口不再追问入口端口（多 user 后所有槽共用 443/8443）
+if grep -q "链式入口端口" "$TARGET"; then
+    bad "47.2 仍在询问已废弃的每槽入口端口" "$(grep -c '链式入口端口' "$TARGET") 处"
+else
+    ok "47.2 新增/编辑不再询问入口端口"
+fi
+
+# 47.3 面板/菜单/详情展示的是真实主端口，而不是 2053/2054 这类废弃值
+if grep -q '入口(共享)' "$TARGET" && grep -q '共享主端口 TCP ${VL_PORT' "$TARGET" \
+   && ! grep -q '2053/2054 显示' "$TARGET"; then
+    ok "47.3 面板展示共享主端口"
+else
+    bad "47.3 面板仍在展示废弃的每槽入口端口" "$(grep -c 'SE_ENTRY_VL' "$TARGET") 处引用"
+fi
 
 group "14. 清理"
 rm -rf "$TMPD" "$TMPC2" "$TMPC3" "$TMPC4" /tmp/t41.out /tmp/t61.out /tmp/t62.out /tmp/t63.out 2>/dev/null

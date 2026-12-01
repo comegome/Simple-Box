@@ -1218,14 +1218,12 @@ print_io_status() {
     local ep="" en="" eshow="" _ip="" n="" _name="" _any=0 _vlp="" _hyp=""
     for n in $(exit_active_slots); do
         exit_slot_env "$n"
-        _vlp="$SE_ENTRY_VL"; _hyp="$SE_ENTRY_HY"
-        # 槽 1 的历史默认值：env 里没写也按 2053/2054 显示（与旧版面板一致）
-        [[ -n "$_vlp" || "$n" != "1" ]] || _vlp=2053
-        [[ -n "$_hyp" || "$n" != "1" ]] || _hyp=2054
+        # 所有槽共用主入站：显示真实监听端口，不再显示已废弃的每槽入口端口
         ep=""
-        [[ -n "$_vlp" ]] && set_has "vless-reality-in" && ep="TCP $_vlp"
-        [[ -n "$_hyp" ]] && set_has "hy2-in" && ep="${ep:+$ep / }UDP $_hyp"
+        set_has "vless-reality-in" && ep="TCP ${VL_PORT:-443}"
+        set_has "hy2-in" && ep="${ep:+$ep / }UDP ${HY_PORT:-8443}"
         [[ -n "$ep" ]] || continue
+        ep="$ep(共享)"
         _any=1
         en="Hysteria2"
         # 连接仍用域名（落地机换 IP 时自动跟随），面板显示解析结果，便于和实测出口 IP 对照。
@@ -3840,47 +3838,13 @@ exit_next_free_slot() {
 # TCP 侧全部落在 Cloudflare 支持代理的 HTTPS 端口上（2053/2083/2087/2096）：
 # 这些端口真实 TLS 流量密度高，且很多企业/校园网只放行这组端口，客户端第一跳
 # 用它们比用 2063 这类自造高位端口更容易出去。UDP 侧取 +1 成对，纯为便于记忆。
-# 槽位超出表长时退回 2053/2054，宁可撞端口被 exit_entry_ports_ok 拦下，也不给空值。
+# 多 user 改造后这些端口不再监听，只作为历史 env 字段的默认值（兼容旧订阅）。
+# 槽位超出表长时退回 2053/2054，仅影响 env 里的显示字段，不影响实际监听。
 EXIT_ENTRY_PORT_PAIRS=("2053 2054" "2083 2084" "2087 2088" "2096 2097" "2106 2107")
 exit_slot_default_ports() {
     local n="${1:-1}" vl hy
     read -r vl hy <<< "${EXIT_ENTRY_PORT_PAIRS[$((n - 1))]:-2053 2054}"
     printf '%s %s' "$vl" "$hy"
-}
-
-# 校验槽 n 的两个入口端口；冲突时打印原因并返回 1
-exit_entry_ports_ok() {
-    local n="$1" vl="$2" hy="$3" p other held
-    if ! validate_port "$vl" || ! validate_port "$hy"; then
-        echo -e "${RED}端口必须是 1-65535${PLAIN}"; return 1
-    fi
-    if [[ "$vl" == "$hy" ]]; then
-        echo -e "${RED}两个入口端口不能相同${PLAIN}"; return 1
-    fi
-    for p in "${VL_PORT:-}" "${HY_PORT:-}" "${SUB_PORT:-}"; do
-        [[ -n "$p" ]] || continue
-        if [[ "$vl" == "$p" || "$hy" == "$p" ]]; then
-            echo -e "${RED}入口端口不能与直连 / 订阅端口 ${p} 重复${PLAIN}"; return 1
-        fi
-    done
-    for other in $(exit_active_slots); do
-        [[ "$other" == "$n" ]] && continue
-        exit_slot_env "$other"
-        if [[ "$vl" == "$SE_ENTRY_VL" || "$hy" == "$SE_ENTRY_HY" ]]; then
-            echo -e "${RED}与出口 ${other} 的入口端口冲突${PLAIN}"; return 1
-        fi
-    done
-    for p in "tcp:$vl" "udp:$hy"; do
-        held=$(port_holder "${p#*:}" "${p%%:*}")
-        [[ -n "$held" ]] || continue
-        exit_slot_env "$n"
-        # 编辑同一个槽时端口本来就被自己占着，放行
-        if [[ "$held" == *sing-box* && ( "${p#*:}" == "$SE_ENTRY_VL" || "${p#*:}" == "$SE_ENTRY_HY" ) ]]; then
-            continue
-        fi
-        echo -e "${RED}端口 ${p#*:}/${p%%:*} 已被 ${held} 占用${PLAIN}"; return 1
-    done
-    return 0
 }
 
 # 选一个已启用的槽位；取消或无效返回 1
@@ -3903,7 +3867,7 @@ exit_detail() {
         _any=1
         _res=$(timeout 2 getent ahostsv4 "$SE_SERVER" 2>/dev/null | awk '{print $1; exit}')
         echo -e " 出口 ${n}: ${CYAN}[Hysteria2]${PLAIN} → ${SE_SERVER}:${SE_PORT}${_res:+  (${_res})}"
-        echo -e "   入口: Reality ${SE_ENTRY_VL:-—} / Hysteria2 ${SE_ENTRY_HY:-—}"
+        echo -e "   入口: 共享主端口 TCP ${VL_PORT:-443} / UDP ${HY_PORT:-8443}（user: exit${n}）"
         echo -e "   后缀: -${SE_LABEL}"
         echo
     done
@@ -3929,7 +3893,7 @@ exit_save_slot() {
 }
 
 exit_add() {
-    local n srv prt pw sni lbl evl ehy dvl dhy mode="" url="" _imp="" _k _v _in=""
+    local n srv prt pw sni lbl evl ehy dvl dhy mode="" url="" _imp="" _k _v _ans=""
     if ! n=$(exit_next_free_slot); then
         echo -e "${YELLOW}已达上限 ${EXIT_SLOTS_MAX} 个出口，请先删除一个${PLAIN}"
         read -r -p "按回车返回..." _ || true
@@ -3961,8 +3925,8 @@ exit_add() {
     else
         ask_trim "落点地址 [${srv:-必填}]: " "$srv" srv
         ask_trim "落点端口 [${prt:-8443}]: " "${prt:-8443}" prt
-        ask "落点 Hysteria2 密码 [回车沿用]: " _in
-        pw="${_in:-$pw}"
+        ask "落点 Hysteria2 密码 [回车沿用]: " _ans
+        pw="${_ans:-$pw}"
         ask_trim "落点 SNI [${sni:-$srv}]: " "${sni:-$srv}" sni
     fi
 
@@ -3979,16 +3943,12 @@ exit_add() {
         read -r -p "按回车返回..." _ || true
         return 0
     fi
-    read -r dvl dhy <<< "$(exit_slot_default_ports "$n")"
-    ask_trim "链式入口端口 · Reality [${dvl}]: " "$dvl" evl
-    ask_trim "链式入口端口 · Hysteria2 [${dhy}]: " "$dhy" ehy
-    if ! exit_entry_ports_ok "$n" "$evl" "$ehy"; then
-        read -r -p "按回车返回..." _ || true
-        return 0
-    fi
+    # 多 user 改造后所有出口共用主入站 443/8443，不再有「每槽一对入口端口」。
+    # 这两个字段只为兼容历史 env 保留默认值，不再提问、也不再校验端口占用。
+    read -r evl ehy <<< "$(exit_slot_default_ports "$n")"
 
     if exit_save_slot "$n" "$srv" "$prt" "$pw" "$sni" "$lbl" "$evl" "$ehy"; then
-        echo -e "${GREEN}✓ 出口 ${n} 已保存（Hysteria2 → ${srv}:${prt}，入口 ${evl}/${ehy}）${PLAIN}"
+        echo -e "${GREEN}✓ 出口 ${n} 已保存（Hysteria2 → ${srv}:${prt}，入口共用 443/8443）${PLAIN}"
         report_exit_health "$n"
     else
         echo -e "${RED}✗ 应用失败${PLAIN}"
@@ -3997,7 +3957,7 @@ exit_add() {
 }
 
 exit_edit() {
-    local n srv prt pw sni lbl evl ehy dvl dhy _in=""
+    local n srv prt pw sni lbl evl ehy dvl dhy _ans=""
     n=$(exit_pick_slot) || return 0
     exit_slot_env "$n"
     srv="$SE_SERVER"; prt="$SE_PORT"; pw="$SE_PASS"; sni="$SE_SNI"
@@ -4005,8 +3965,8 @@ exit_edit() {
 
     ask_trim "落点地址 [${srv:-必填}]: " "$srv" srv
     ask_trim "落点端口 [${prt:-8443}]: " "${prt:-8443}" prt
-    ask "落点 Hysteria2 密码 [回车沿用]: " _in
-    pw="${_in:-$pw}"
+    ask "落点 Hysteria2 密码 [回车沿用]: " _ans
+    pw="${_ans:-$pw}"
     ask_trim "落点 SNI [${sni:-$srv}]: " "${sni:-$srv}" sni
     if [[ -z "$srv" || -z "$pw" ]] || ! validate_port "$prt"; then
         echo -e "${RED}落点地址 / 端口 / 密码不完整${PLAIN}"
@@ -4021,14 +3981,8 @@ exit_edit() {
         read -r -p "按回车返回..." _ || true
         return 0
     fi
-    read -r dvl dhy <<< "$(exit_slot_default_ports "$n")"
-    evl="${evl:-$dvl}"; ehy="${ehy:-$dhy}"
-    ask_trim "链式入口端口 · Reality [${evl}]: " "$evl" evl
-    ask_trim "链式入口端口 · Hysteria2 [${ehy}]: " "$ehy" ehy
-    if ! exit_entry_ports_ok "$n" "$evl" "$ehy"; then
-        read -r -p "按回车返回..." _ || true
-        return 0
-    fi
+    # 同 exit_add：入口端口只保留字段兼容，不再提问与校验
+    read -r evl ehy <<< "$(exit_slot_default_ports "$n")"
 
     if exit_save_slot "$n" "$srv" "$prt" "$pw" "$sni" "$lbl" "$evl" "$ehy"; then
         echo -e "${GREEN}✓ 出口 ${n} 已更新${PLAIN}"
@@ -4040,11 +3994,11 @@ exit_edit() {
 }
 
 exit_delete() {
-    local n _k _in=""
+    local n _k _ans=""
     n=$(exit_pick_slot) || return 0
     exit_slot_env "$n"
-    ask "确认删除出口 ${n}（${SE_SERVER}:${SE_PORT}，-${SE_LABEL}）？[y/N]: " _in
-    if [[ "${_in,,}" != y* ]]; then
+    ask "确认删除出口 ${n}（${SE_SERVER}:${SE_PORT}，-${SE_LABEL}）？[y/N]: " _ans
+    if [[ "${_ans,,}" != y* ]]; then
         echo -e "${YELLOW}已取消${PLAIN}"
         read -r -p "按回车返回..." _ || true
         return 0
@@ -4052,11 +4006,11 @@ exit_delete() {
     if [[ "$n" == "1" ]]; then
         EXIT_TYPE="none"
         EXIT_LABEL=""; EXIT_ENTRY_VL=""; EXIT_ENTRY_HY=""
-        for _k in EXIT_HY_SERVER EXIT_HY_PORT EXIT_HY_PASS EXIT_HY_SNI; do
+        for _k in EXIT_HY_SERVER EXIT_HY_PORT EXIT_HY_PASS EXIT_HY_SNI EXIT_VL_UUID EXIT_HY_PW; do
             printf -v "$_k" '%s' ""
         done
     else
-        for _k in SERVER PORT PASS SNI SKIP LABEL ENTRY_VL ENTRY_HY; do
+        for _k in SERVER PORT PASS SNI SKIP LABEL ENTRY_VL ENTRY_HY UUID PW; do
             exit_slot_set "$n" "$_k" ""
         done
     fi
@@ -4075,14 +4029,14 @@ menu_exit() {
         sync_env_locals
         [ -t 1 ] && clear
         echo -e "${GRAY}=================== 出站管理 ===================${PLAIN}"
-        printf '   %s%s%s%s%s\n' "#  " "协议        " "落点                        " "入口            " "标签"
+        printf '   %s%s%s%s%s\n' "#  " "协议        " "落点                        " "入口(共享)      " "标签"
         local n _any=0 _pname
         for n in $(exit_active_slots); do
             exit_slot_env "$n"
             _any=1
             _pname="Hysteria2"
             printf '   %-3s%-12s%-28s%-16s%s\n' "$n" "$_pname" "${SE_SERVER}:${SE_PORT}" \
-                "${SE_ENTRY_VL} / ${SE_ENTRY_HY}" "$SE_LABEL"
+                "TCP ${VL_PORT:-443}/UDP ${HY_PORT:-8443}" "$SE_LABEL"
         done
         [[ "$_any" == "1" ]] || echo -e "   ${GRAY}（未配置出站，全部走直连）${PLAIN}"
         if [[ "${EXIT_TYPE:-none}" != "none" && "${EXIT_TYPE:-none}" != "hy2" ]]; then

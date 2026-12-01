@@ -1642,7 +1642,7 @@ _a=$(grep -n 'apply_exit_config' <<<"$_rr" | head -1 | cut -d: -f1)
 
 # 30.7 槽位上限常量存在且本版锁死为 1
 _max=$(grep -oP '^EXIT_SLOTS_MAX=\K[0-9]+' "$TARGET" | head -1)
-[[ "$_max" == "4" ]] && ok "30.7 EXIT_SLOTS_MAX=4（槽 1..4）" \
+[[ "$_max" == "5" ]] && ok "30.7 EXIT_SLOTS_MAX=5（槽 1..5）" \
     || bad "30.7 EXIT_SLOTS_MAX 取值异常" "=${_max:-未定义}"
 
 group "31. 第二出口（hy2-only）与菜单"
@@ -1729,7 +1729,7 @@ _slots_active=$( (unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI EXIT_UUID EXIT_
   exit_active_slots | tr '\n' ' ') )
 _s1rule=$(sed -n 3p "$SB31/slot1only" 2>/dev/null || true)
 [[ "$_s1" == "vless-reality-in hy2-in" && "$_s1o" == "direct exit-out" && "$_s1rule" == "1" \
-   && "$_max31" == "4" && "$_slots_active" == "1 " ]] \
+   && "$_max31" == "5" && "$_slots_active" == "1 " ]] \
     && ok "31.3 槽 2 为空时只生成槽 1 的中转单元（槽 2 结构存在但不生效）" \
     || bad "31.3 槽 2 为空仍产生多余结构" "$_s1 / $_s1o"
 

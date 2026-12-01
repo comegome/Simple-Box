@@ -2650,12 +2650,14 @@ uninstall_all() {
 # 1. VLESS-Reality 独立模块配置
 
 # ==================== 出站槽位 ====================
-# 结构按 N 槽写，上限由 EXIT_SLOTS_MAX 锁死（4）；env 持久化由循环按槽写出，
+# 结构按 N 槽写，上限由 EXIT_SLOTS_MAX 锁死（5）；env 持久化由循环按槽写出，
 # 加槽位只需要改这个常量（入口端口表 EXIT_ENTRY_PORT_PAIRS 够长即可）。
+# 注意：多 user + auth_user 改造后，所有槽实际共用 443(VL)/8443(Hy2) 两个入站，
+# EXIT<n>_ENTRY_* 只用于面板显示与端口冲突校验，不再各自起监听。
 # 槽 1 沿用历史字段与 tag（exit-vless-in / exit-hy2-in / exit-out），
 # 槽 n>1 用 EXIT<n>_* 字段与 exit<n>-* tag。槽 1 的字段名与 tag 一个都不许改：
 # 存量节点的订阅、客户端配置全都指着它们。
-EXIT_SLOTS_MAX=4
+EXIT_SLOTS_MAX=5
 
 # 把槽 n 映射成统一局部变量 SE_*。槽 1 读历史字段 EXIT_HY_*，
 # 槽 n>1 读 EXIT<n>_*；两种都直接读 env，不依赖调用方先 sync。
@@ -3797,7 +3799,7 @@ exit_next_free_slot() {
 # 这些端口真实 TLS 流量密度高，且很多企业/校园网只放行这组端口，客户端第一跳
 # 用它们比用 2063 这类自造高位端口更容易出去。UDP 侧取 +1 成对，纯为便于记忆。
 # 槽位超出表长时退回 2053/2054，宁可撞端口被 exit_entry_ports_ok 拦下，也不给空值。
-EXIT_ENTRY_PORT_PAIRS=("2053 2054" "2083 2084" "2087 2088" "2096 2097")
+EXIT_ENTRY_PORT_PAIRS=("2053 2054" "2083 2084" "2087 2088" "2096 2097" "2106 2107")
 exit_slot_default_ports() {
     local n="${1:-1}" vl hy
     read -r vl hy <<< "${EXIT_ENTRY_PORT_PAIRS[$((n - 1))]:-2053 2054}"

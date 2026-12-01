@@ -2816,7 +2816,7 @@ _e46b=$(mktemp); printf 'VL_UUID="11111111-1111-1111-1111-111111111111"\n' > "$_
 _c46b="$SB46/cfg46b.json"
 render46b() {
   ( source "$TARGET" >/dev/null 2>&1
-    ENV_FILE="$_e46b"; CONF_FILE="$_c46b"
+    ENV_FILE="$_e46b"; CONF_FILE="$_c46b"; CONF_DIR="$SB46"
     unset EXIT_VL_UUID EXIT_HY_PW EXIT3_VL_UUID EXIT3_HY_PW
     EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"
     EXIT_HY_PASS="p1"; EXIT_HY_SNI="isif.example.com"; EXIT_LABEL="ISIF"
@@ -2852,6 +2852,36 @@ _fc46=$( ( source "$TARGET" >/dev/null 2>&1
   exit_slot_creds 1 >/dev/null 2>&1 && echo leaked || echo closed ) 2>/dev/null )
 [[ "$_fc46" == "closed" ]] && ok "46.11 env 不可写时凭据生成 fail-closed" \
     || bad "46.11 env 不可写却继续生成凭据（会与配置各生成一套）" "$_fc46"
+
+# 46.12 同进程链路：apply_exit_config 之后再取凭据，必须与 config.json 里的值一致
+# （子 shell 丢内存 → 订阅渲染再生成一套，这个用例专抓那种形状）
+_e46c=$(mktemp); printf 'VL_UUID="11111111-1111-1111-1111-111111111111"\n' > "$_e46c"
+_c46c="$SB46/cfg46c.json"
+mk46cfg "$_c46c"
+cat > "$SB46/t4612.sh" <<'EOS'
+source "$1"; ENV_FILE="$2"; CONF_FILE="$3"; CONF_DIR="$4"
+unset EXIT_VL_UUID EXIT_HY_PW
+EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"
+EXIT_HY_PASS="p1"; EXIT_HY_SNI="isif.example.com"; EXIT_LABEL="ISIF"
+apply_exit_config || { echo "apply-failed"; exit 2; }
+cfg=$(python3 -c "
+import json
+d=json.load(open('$CONF_FILE'))
+print([u for u in d['inbounds'][0]['users'] if u.get('name')=='exit1'][0]['uuid'])
+")
+exit_slot_creds 1 >/dev/null 2>&1 || { echo "creds-failed"; exit 3; }
+echo "cfg=$cfg"
+echo "mem=$SE_UUID"
+echo "disk=$(grep -oP '^EXIT_VL_UUID=\"\K[^\"]+' "$ENV_FILE")"
+EOS
+_4612=$(bash "$SB46/t4612.sh" "$TARGET" "$_e46c" "$_c46c" "$SB46" 2>/dev/null)
+_c=$(sed -n 's/^cfg=//p' <<<"$_4612"); _m=$(sed -n 's/^mem=//p' <<<"$_4612"); _d=$(sed -n 's/^disk=//p' <<<"$_4612")
+if [[ -n "$_c" && "$_c" == "$_m" && "$_c" == "$_d" ]]; then
+    ok "46.12 同进程 apply 后凭据一致（config = 内存 = env）"
+else
+    bad "46.12 同进程链路凭据不一致（config/内存/env 各一套）" "cfg=${_c:-空} mem=${_m:-空} disk=${_d:-空}"
+fi
+rm -f "$_e46c"
 
 rm -rf "$SB46"
 

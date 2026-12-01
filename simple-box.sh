@@ -1526,7 +1526,7 @@ generate_full_client_config() {
 proxies:
 EOF
 
-    emit_nodes proto_proxy "$full_config_file"
+    emit_nodes proto_proxy "$full_config_file" || return 1
 
     cat >> "$full_config_file" <<EOF
 
@@ -1552,12 +1552,12 @@ EOF
     local provider_file="${WEB_DIR}/${token}/provider.yaml"
     printf 'proxies:\n' > "$provider_file"
 
-    emit_nodes proto_proxy "$provider_file"
+    emit_nodes proto_proxy "$provider_file" || return 1
 
     # 3. 组装原生分享链接
     local links_out="${WEB_DIR}/${token}/links.txt"
     : > "$links_out"
-    emit_nodes proto_link "$links_out"
+    emit_nodes proto_link "$links_out" || return 1
 
     tidy_proxies "$full_config_file"
     tidy_proxies "$provider_file"
@@ -1904,7 +1904,9 @@ _render_and_reload() {
     # 不做配置回滚：调用方已经用 write_singbox_config 把新配置 mv 到正式位置，
     # 此处再备份只会备份到「刚写入的新配置」，回滚等于把坏配置复制回自己。
     # 与其保留一个假的保护，不如直接失败并要求重装（重装会用同一份输入重建）。
-    apply_exit_config
+    # 调用方是 `_render_and_reload || _rc=$?`，处于 || 左侧时 set -e 整体失效，
+    # 所以每一步都必须显式接返回值，否则 fail-closed 会被吞掉继续重启服务。
+    apply_exit_config || return 1
 
     if ! /usr/local/bin/sing-box check -c "$CONF_FILE" >/dev/null 2>&1; then
         echo -e "${RED}sing-box 配置校验失败，服务未启动。${PLAIN}"
@@ -1924,7 +1926,7 @@ _render_and_reload() {
         return 1
     fi
 
-    regen_subscription
+    regen_subscription || return 1
 
     # setup_caddy_subscription 末尾已经 reload 过一次 Caddy，这里不再重复调用，
     # 只补一次监听校验（热重载后端口偶尔要几百毫秒才起来）。
@@ -2726,6 +2728,19 @@ exit_slot_creds() {
     local n="${1:-1}" u pw
     u=$(exit_slot_get "$n" UUID); pw=$(exit_slot_get "$n" PW)
     local _k
+    # 内存为空 ≠ 没生成过：apply_exit_config 在子 shell 里生成的那一套已经落盘，
+    # 子 shell 退出后父进程内存是空的。这里必须先回读磁盘，否则订阅渲染会再生成
+    # 一套（服务端 A、客户端 B），新加出口首次保存后直接连不上。
+    if [[ -z "$u" ]]; then
+        _k=$(exit_slot_field_var "$n" UUID)
+        u=$(env_get_kv "$_k" 2>/dev/null || true)
+        [[ -n "$u" ]] && exit_slot_set "$n" UUID "$u"
+    fi
+    if [[ -z "$pw" ]]; then
+        _k=$(exit_slot_field_var "$n" PW)
+        pw=$(env_get_kv "$_k" 2>/dev/null || true)
+        [[ -n "$pw" ]] && exit_slot_set "$n" PW "$pw"
+    fi
     if [[ -z "$u" ]]; then
         u=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || python3 -c 'import uuid;print(uuid.uuid4())')
         _k=$(exit_slot_field_var "$n" UUID)
@@ -2782,15 +2797,20 @@ apply_exit_config() {
     # /proc/<pid>/cmdline 里。改成 0600 临时 TSV 交给 python，读完立刻删。
     tmp=$(mktemp "${CONF_DIR}/.exits.XXXXXX") || return 1
     TMP_CLEANUP+=("$tmp")
-    (
-        umask 077
-        for n in "${slots[@]}"; do
-            exit_slot_env "$n"; exit_slot_creds "$n" || exit 1
-            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-                "$n" "$SE_SERVER" "$SE_PORT" "$SE_PASS" "$SE_SNI" "$SE_SKIP" \
-                "$SE_UUID" "$SE_PW"
-        done > "$tmp"
-    ) || { rm -f "$tmp"; return 1; }
+    # 凭据在父 shell 里生成：放进 ( ... ) 子 shell 时，exit_slot_set 写的内存
+    # 随子 shell 一起丢失，随后的订阅渲染会再生成一套凭据（实测踩过）。
+    local _um; _um=$(umask); umask 077
+    : > "$tmp"
+    for n in "${slots[@]}"; do
+        exit_slot_env "$n"
+        if ! exit_slot_creds "$n"; then
+            umask "$_um"; rm -f "$tmp"; return 1
+        fi
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+            "$n" "$SE_SERVER" "$SE_PORT" "$SE_PASS" "$SE_SNI" "$SE_SKIP" \
+            "$SE_UUID" "$SE_PW" >> "$tmp"
+    done
+    umask "$_um"
 
     python3 - "$CONF_FILE" "$tmp" <<'PY'
 import json, os, stat, sys

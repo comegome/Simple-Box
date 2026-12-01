@@ -2710,9 +2710,12 @@ env_put_kv() {
         return 1
     }
     tmp=$(mktemp "${ENV_FILE}.tmp.XXXXXX") || return 1
+    TMP_CLEANUP+=("$tmp")
+    # 键匹配与 env_get_kv 保持一致：用 index() 字面匹配前缀，不用正则（键里出现
+    # 正则元字符时 "$0 ~ ^" k "=" 会匹配到别的行）
     awk -v k="$k" -v v="$v" '
         BEGIN { done = 0 }
-        $0 ~ "^" k "=" { print k "=\"" v "\""; done = 1; next }
+        index($0, k "=") == 1 { print k "=\"" v "\""; done = 1; next }
         { print }
         END { if (!done) print k "=\"" v "\"" }
     ' "$ENV_FILE" > "$tmp" || { rm -f "$tmp"; return 1; }

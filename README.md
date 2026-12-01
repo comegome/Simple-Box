@@ -37,7 +37,7 @@ simbo
 
 * 支持 VLESS-Reality / Hysteria2 双协议节点
 * 协议集合在**安装期**一次定死（两个都装 / 只 Reality / 只 Hy2），运行期没有开关位；要改集合重跑安装即可，凭证默认沿用
-* **多出口（链式落地）**：入口机保留直连节点，可同时挂最多 4 个 Hysteria2 落地，每个落地一组独立入口端口
+* **多出口（链式落地）**：入口机保留直连节点，可同时挂最多 5 个 Hysteria2 落地；所有落地**共用主入站 443/8443**，靠入站里的 per-user 凭据 + `auth_user` 路由区分，不再为每个落地单独开端口
 * 安装时自动探测本机已有站点，默认用它做伪装域名，并复用其证书（无需再申请）
 * 使用 sing-box 单内核驱动，支持内核在线升级
 * 纯 IPv4 架构：不读也不改系统的 IPv6 配置，双栈 VPS 上安装同样干净
@@ -45,7 +45,8 @@ simbo
 * 支持 IP 自签或 Cloudflare 托管域名（证书通过 acme.sh + DNS-01 自动申请与续期）
 * 提供高度隐私保护的 Clash / Mihomo 托管配置及纯节点列表
 * 支持自定义所有节点的统一名称前缀、中转节点后缀
-* 所有端口（直连入口、链式入口、订阅端口）均可在菜单中修改
+* 所有端口（直连入口、订阅端口）均可在菜单中修改
+* **连接地址是安装期常量 `CONNECT_HOST`**：写进 `env.conf`，订阅与节点列表一律用它（默认取安装时探测到的公网 IP）。渲染期不再做「域名优先 / 现场解析」，所以订阅里的地址不会随 DNS 变动而漂移；`HY_DOMAIN` 只作为 Hy2 的 SNI 与证书身份
 * 支持修改重置订阅地址的链接（旧链接立即作废）
 
 ---
@@ -131,9 +132,9 @@ simbo
 
 ```
 =================== 出站管理 ===================
-   #  协议        落点                        入口            标签
-   1  Hysteria2   isif.example.com:8443      2053 / 2054     ISIF
-   2  Hysteria2   sl.example.com:8443        2083 / 2084     SL
+   #  协议        落点                        入口(共享)      标签
+   1  Hysteria2   isif.example.com:8443      TCP 443/UDP 8443  ISIF
+   2  Hysteria2   sl.example.com:8443        TCP 443/UDP 8443  SL
 ------------------------------------------------
  1. 查看出站详情
  2. 新增出口
@@ -143,9 +144,9 @@ simbo
 ================================================
 ```
 
-* 一个「出口」= 一组独立的链式入口端口 + 一个 `exit<n>-out` 出站 + 订阅里两条带后缀的节点
-* 入口端口默认取 **Cloudflare 支持代理的 HTTPS 端口**：槽 1 = `2053 / 2054`，槽 2 = `2083 / 2084`，槽 3 = `2087 / 2088`，槽 4 = `2096 / 2097`（TCP 用 CF 放行端口，UDP 取 +1 成对）
-* 当前上限 **4 个出口**（槽 1–4）；出口只支持 **Hysteria2**（实测第二跳 hy2 比 Reality 快约 2.8 倍，且落地全用 hy2）
+* 一个「出口」= 入站里多一个 `exit<n>` 用户 + 一条 `auth_user` 路由规则 + 一个 `exit<n>-out` 出站 + 订阅里两条带后缀的节点
+* **不再有「每槽入口端口」**：所有出口都走主入站的 443（Reality）与 8443（Hy2），客户端用「主端口 + 该槽自己的 uuid/密码」接入。`EXIT<n>_ENTRY_VL/HY` 只剩历史 env 兼容，不再监听、面板也不再显示
+* 当前上限 **5 个出口**（槽 1–5，`EXIT_SLOTS_MAX`）；出口只支持 **Hysteria2**（实测第二跳 hy2 比 Reality 快约 2.8 倍，且落地全用 hy2）
 * 完整的加/删/验收步骤见下方 [🔗 多出口（链式落地）完整配置步骤](#多出口链式落地完整配置步骤)
 
 #### 菜单 3：订阅地址配置
@@ -210,14 +211,14 @@ simbo
 * 入口机线路好（延迟低、抗封锁），但落地 IP 不理想；
 * 落地机 IP 干净（流媒体、注册、解锁），但本地直连它丢包严重。
 
-出站中转让 **终端连入口机（加密伪装），入口机再把流量交给落地机出口**。原有直连节点保持不变，入口机可以同时挂多个落地，每个落地一组独立的链式入口端口与订阅节点，客户端自己选走哪一条。
+出站中转让 **终端连入口机（加密伪装），入口机再把流量交给落地机出口**。原有直连节点保持不变，入口机可以同时挂多个落地；每条落地在入站里是一个独立用户，客户端用「同一个 443/8443 + 该用户自己的凭据」接入，由 `auth_user` 路由到对应落地。
 
 ### 拓扑
 
 ```
-客户端 ──Reality/Hysteria2(443/8443)──────────► 入口机 ──► 直出（默认，不改动）
-       ├─Reality/Hysteria2(2053/2054)─exit-out──► 落地 A ──► 目标站
-       └─Reality/Hysteria2(2083/2084)─exit2-out─► 落地 B ──► 目标站
+客户端 ──Reality/Hysteria2(443/8443, 基础用户)──────────► 入口机 ──► 直出（默认，不改动）
+       ├─Reality/Hysteria2(443/8443, user exit1)─exit-out──► 落地 A ──► 目标站
+       └─Reality/Hysteria2(443/8443, user exit2)─exit2-out─► 落地 B ──► 目标站
 ```
 
 * 直连节点：`FN-VLESS-Reality`、`FN-Hysteria2`
@@ -254,15 +255,13 @@ simbo
 粘贴落地机的 provider.yaml 地址: https://landing.example.com:8444/<token>/provider.yaml
 ✓ 已导入落点 landing.example.com:8443
 节点后缀 [EXIT2]: SL
-链式入口端口 · Reality [2083]:
-链式入口端口 · Hysteria2 [2084]:
-✓ 出口 2 已保存（Hysteria2 → landing.example.com:8443，入口 2083/2084）
+✓ 出口 2 已保存（Hysteria2 → landing.example.com:8443，入口共用 443/8443）
 ✓ 出站连通性正常
 ```
 
 * 粘贴地址后自动识别地址、端口、密码、SNI（只认 Hysteria2 节点；找不到会直接报错）；
-* 方括号里是当前值，**回车即沿用**；入口端口默认按上表的 CF 端口对给；
-* 端口会校验：不能与 `443 / 8443 / 8444`、另一个出口的入口端口冲突，且上机前用 `ss` 确认空闲；
+* 方括号里是当前值，**回车即沿用**；保存后该槽会自动获得一套新的 uuid / 密码；
+* 入口端口不再询问：所有出口共用 443/8443，端口冲突问题随之消失；
 * 最后一行是自动连通性自检：`✓ 正常` / `✗ 连不通（端口没放行或密码不对）` / `⚠ IP 与落地机不一致（对方也在中转）`。
 
 保存后脚本会立刻重建 `config.json`、刷新订阅并重启 sing-box，无需手工重启。
@@ -270,31 +269,31 @@ simbo
 ### 步骤三：验证四条链路
 
 ```
-# 入口机上起临时客户端，比出口 IP 的 hash
-via2053 / via2054 = 落地 A 的出口 IP
-via2083 / via2084 = 落地 B 的出口 IP
+# 客户端里每条落地都有 Reality + Hy2 两条，出口 IP 应分别对应各自落地
+FN-VLESS-Reality-ISIF / FN-Hysteria2-ISIF = 落地 A 的出口 IP
+FN-VLESS-Reality-SL   / FN-Hysteria2-SL   = 落地 B 的出口 IP
 ```
 
-1. `3. 出站管理` → `1. 查看出站详情`，核对每个出口的落点、入口端口与后缀；
+1. `3. 出站管理` → `1. 查看出站详情`，核对每个出口的落点、标签，以及它对应的 `user exit<n>`；
 2. `1. 原始订阅信息`，两个出口时应看到 **6 条**（2 直连 + 2×2 出口）；
 3. 客户端重新拉订阅，逐个节点测出口 IP：`-ISIF` 两条应等于落地 A，`-SL` 两条应等于落地 B；
 4. 直连节点测出来应等于**入口机**的 IP。
 
 ### 步骤四：编辑 / 删除出口
 
-* `3. 编辑出口`：选编号后改落点、密码、后缀、两个入口端口（不换协议）；
+* `3. 编辑出口`：选编号后改落点、密码、后缀（不换协议；凭据保持不变）；
 * `4. 删除出口`：选编号并确认，该槽的 inbound、outbound、route 规则与订阅节点一并移除，订阅与 `config.json` 回到删除前的单出口形态。
 
 ### 生成的配置长什么样
 
 ```json
 "inbounds": [
-  { "tag": "vless-reality-in",  "listen_port": 443  },
-  { "tag": "hy2-in",            "listen_port": 8443 },
-  { "tag": "exit-vless-in",     "listen_port": 2053 },
-  { "tag": "exit-hy2-in",       "listen_port": 2054 },
-  { "tag": "exit2-vless-in",    "listen_port": 2083 },
-  { "tag": "exit2-hy2-in",      "listen_port": 2084 }
+  { "tag": "vless-reality-in", "listen_port": 443,
+    "users": [ { "uuid": "<基础用户>" }, { "name": "exit1", "uuid": "<槽1>" },
+                { "name": "exit2", "uuid": "<槽2>" } ] },
+  { "tag": "hy2-in",           "listen_port": 8443,
+    "users": [ { "password": "<基础>" }, { "name": "exit1", "password": "<槽1>" },
+                { "name": "exit2", "password": "<槽2>" } ] }
 ],
 "outbounds": [
   { "tag": "direct",    "type": "direct" },
@@ -303,16 +302,14 @@ via2083 / via2084 = 落地 B 的出口 IP
 ],
 "route": {
   "rules": [
-    { "inbound": ["exit-vless-in"],  "outbound": "exit-out"  },
-    { "inbound": ["exit-hy2-in"],    "outbound": "exit-out"  },
-    { "inbound": ["exit2-vless-in"], "outbound": "exit2-out" },
-    { "inbound": ["exit2-hy2-in"],   "outbound": "exit2-out" }
+    { "auth_user": ["exit1"], "outbound": "exit-out"  },
+    { "auth_user": ["exit2"], "outbound": "exit2-out" }
   ],
   "final": "direct"
 }
 ```
 
-`route.final = direct` 意味着**任何没有命中的流量都走直连**，中转只在被显式匹配的入口上生效。槽 1 的 tag 与字段名保持不变，存量客户端的节点名与订阅地址不受影响。
+`route.final = direct` 意味着**任何没有命中的流量都走直连**，中转只在 `auth_user` 命中时生效。所以出口既不加监听端口、也不影响直连节点；删掉一个出口只是少一个用户和一条规则。
 
 ### 排错
 
@@ -321,7 +318,7 @@ via2083 / via2084 = 落地 B 的出口 IP
 | 出口节点连不上，日志 `recvmmsg: connection refused` | 落地机 UDP 端口没放行，或地址/密码不对 | `nc -zvu landing.example.com 8443` 验证；重新 import |
 | 自检 `✗ 出站连不通` | 落地侧 UDP 不通 / 密码错误 | 见上一行；**UDP 不通的落地不能当出口** |
 | 自检 `⚠ 出站 IP 与落地机不一致` | 落地机自己也在中转 | 在落地机删除它自己的出口，或换一台 |
-| 新增时报「端口已被占用」 | 入口端口被其它服务占用 | 换一个端口；`ss -tulnp \| grep :<端口>` 看占用者 |
+| 新增的出口连不上，日志 `unknown UUID` | 客户端用的是旧凭据（槽被删过又重建） | 重新拉一次订阅；服务端 `config.json` 里该槽的 uuid 与订阅必须一致 |
 
 ### 延迟预期
 
@@ -370,7 +367,7 @@ via2083 / via2084 = 落地 B 的出口 IP
 这两个主流发行版的官方系统仓库已内置 Caddy（v2.6.2+），无需引入任何第三方软件源、第三方 GPG Keyring 或编译环境，即可实现极简、稳定、无外部网络依赖的自闭环安装与运行。
 
 #### Q8：开启出站中转后，原来的直连节点会受影响吗？
-不会。中转是**额外的入口端口**（每个出口一组，默认 2053/2054、2083/2084），直连节点（443 / 8443）的 inbound、参数与订阅条目完全不变。删除出口后配置与订阅回到没有该出口时的状态。
+不会。每个出口只是**主入站里多一个用户**（`exit1`…`exit5`）与一条 `auth_user` 路由规则，直连节点的 uuid/密码、443/8443 的监听与订阅条目完全不变。删除出口后用户、规则、出站与订阅节点一并消失，配置回到删除前的状态。
 
 #### Q9：为什么中转节点比直连慢？
 中转要多走一段「入口机 → 落地机」，延迟天然叠加。中转的价值是**落地 IP**，不是延迟。如果只是日常浏览，用直连；需要干净落地 IP 时再切到 `-SG` 节点。
@@ -382,8 +379,8 @@ via2083 / via2084 = 落地 B 的出口 IP
 ```bash
 systemctl status sing-box caddy --no-pager        # 检查服务运行状态
 sing-box check -c /etc/sing-box/config.json       # 校验 sing-box 配置完整性
-ss -tlnp | grep -E ':(443|8444|2053|2083)'        # Reality / 订阅 / 链式入口
-ss -ulnp | grep -E ':(8443|2054|2084)'            # Hysteria2 与链式中转入口
+ss -tlnp | grep -E ':(443|8444)'                  # Reality / 订阅（出口不再单独监听）
+ss -ulnp | grep -E ':8443'                        # Hysteria2（出口同样共用这个端口）
 iptables -t nat -S PREROUTING | grep REDIRECT     # 4.0 起应为空（旧版端口跳跃规则会被安装时清理）
 grep -oE '^EXIT[0-9]*_[A-Z_]+' /etc/sing-box/env.conf   # 只看出口字段名（不打印密码）
 ```
@@ -417,7 +414,7 @@ DIRECT_SUFFIXES="example.com"          # 多个后缀用空格分隔
 
 ```bash
 bash -n simple-box.sh            # 语法
-bash test-regression.sh          # 全量回归（361 条，普通用户即可）
+bash test-regression.sh          # 全量回归（384 条，普通用户即可）
 ```
 
 套件全部在 `mktemp` 沙箱里跑、系统命令有桩，不需要 root；`simple-box.sh` 的 EUID 检查只在真正执行时生效。`.github/workflows/ci.yml` 在每次 push / PR 跑同样的两件事（静态检查 + 全量回归）。

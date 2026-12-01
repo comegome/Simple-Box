@@ -2685,6 +2685,9 @@ exit_slot_env() {
         _v="EXIT${n}_PASS";      SE_PASS="${!_v:-}"
         _v="EXIT${n}_SNI";       SE_SNI="${!_v:-}"
         _v="EXIT${n}_SKIP_CERT"; SE_SKIP="${!_v:-false}"
+        # 渲染期派生：落点 SNI 是裸 IP ⇒ 对方必然用自签证书，校验必须关掉。
+        # 不依赖 env 里的 SKIP_CERT 是否被正确写入（UI 保存路径曾把它写丢）。
+        if [[ "$SE_SNI" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then SE_SKIP="true"; fi
         _v="EXIT${n}_LABEL";     SE_LABEL="${!_v:-EXIT${n}}"
         _v="EXIT${n}_ENTRY_VL";  SE_ENTRY_VL="${!_v:-}"
         _v="EXIT${n}_ENTRY_HY";  SE_ENTRY_HY="${!_v:-}"
@@ -3890,6 +3893,15 @@ exit_save_slot() {
     exit_slot_set "$n" LABEL "$6"
     exit_slot_set "$n" ENTRY_VL "$7"
     exit_slot_set "$n" ENTRY_HY "$8"
+    # 第 9 个参数显式给 skip；没给时按「落点是裸 IP ⇒ 自签证书」兜底。
+    # 不自作主张只依赖 IP 形状：落地用自签但填了域名的场景同样存在。
+    if [[ -n "${9:-}" ]]; then
+        exit_slot_set "$n" SKIP_CERT "$9"
+    elif [[ "$5" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+        exit_slot_set "$n" SKIP_CERT "true"
+    else
+        exit_slot_set "$n" SKIP_CERT "false"
+    fi
     [[ "$n" == "1" ]] && EXIT_TYPE="hy2"
     apply_exit_reload || return 1
     return 0
@@ -3939,6 +3951,8 @@ exit_add() {
         return 0
     fi
     [[ -n "$sni" ]] || sni="$srv"
+    _sk=""; ask "落地证书 [1=正规域名证书 2=自签(IP，跳过校验)，默认 2]: " _sk
+    [[ "$_sk" == "1" ]] && skip_flag="false" || skip_flag="true"
 
     ask_trim "节点后缀 [${lbl:-EXIT$n}]: " "${lbl:-EXIT$n}" lbl
     if [[ ! "$lbl" =~ ^[A-Za-z0-9_-]+$ ]]; then
@@ -3950,7 +3964,7 @@ exit_add() {
     # 这两个字段只为兼容历史 env 保留默认值，不再提问、也不再校验端口占用。
     read -r evl ehy <<< "$(exit_slot_default_ports "$n")"
 
-    if exit_save_slot "$n" "$srv" "$prt" "$pw" "$sni" "$lbl" "$evl" "$ehy"; then
+    if exit_save_slot "$n" "$srv" "$prt" "$pw" "$sni" "$lbl" "$evl" "$ehy" "$skip_flag"; then
         echo -e "${GREEN}✓ 出口 ${n} 已保存（Hysteria2 → ${srv}:${prt}，入口共用 443/8443）${PLAIN}"
         report_exit_health "$n"
     else
@@ -3984,10 +3998,14 @@ exit_edit() {
         read -r -p "按回车返回..." _ || true
         return 0
     fi
+    _skd="2"; [[ "$SE_SKIP" == "true" ]] || _skd="1"
+    _sk=""; ask "落地证书 [1=正规域名证书 2=自签(IP，跳过校验)，当前 ${_skd}]: " _sk
+    _sk="${_sk:-$_skd}"
+    [[ "$_sk" == "1" ]] && skip_flag="false" || skip_flag="true"
     # 同 exit_add：入口端口只保留字段兼容，不再提问与校验
     read -r evl ehy <<< "$(exit_slot_default_ports "$n")"
 
-    if exit_save_slot "$n" "$srv" "$prt" "$pw" "$sni" "$lbl" "$evl" "$ehy"; then
+    if exit_save_slot "$n" "$srv" "$prt" "$pw" "$sni" "$lbl" "$evl" "$ehy" "$skip_flag"; then
         echo -e "${GREEN}✓ 出口 ${n} 已更新${PLAIN}"
         report_exit_health "$n"
     else

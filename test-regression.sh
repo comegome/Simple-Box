@@ -1136,7 +1136,7 @@ fi
 
 # 17.14 四个端口都可设置：直连走协议参数，链式走出口设置
 ! grep -q '链式入口端口' "$TARGET" && ok "17.14 不再询问已废弃的每槽入口端口" || bad "17.14 仍在询问入口端口"
-grep -q '入口共用 443/8443' "$TARGET" && ok "17.14 保存提示说明入口共用主端口" || bad "17.14 保存提示仍指向每槽端口"
+grep -qE '入口共用 \$\{VL_PORT:-443\}/\$\{HY_PORT:-8443\}' "$TARGET" && ok "17.14 保存提示说明入口共用主端口（跟随实际端口）" || bad "17.14 保存提示仍指向每槽端口"
 
 # 17.8 旧版 vless 出口已移除：EXIT_TYPE=vless 视为无出口，不生成中转
 EXIT_TYPE="vless"; EXIT_HY_SERVER=""; EXIT_HY_PORT=""
@@ -2880,6 +2880,49 @@ else
     bad "46.12 同进程链路凭据不一致（config/内存/env 各一套）" "cfg=${_c:-空} mem=${_m:-空} disk=${_d:-空}"
 fi
 rm -f "$_e46c"
+
+rm -rf "$SB46"
+
+group "48. 槽 1 的证书类型与字段映射"
+
+# 48.1 槽 1 走 SKIP_CERT 不再崩：exit_slot_field_var 必须同时认 SKIP 与 SKIP_CERT
+_s481=$( ( source "$TARGET" >/dev/null 2>&1
+  a=$(exit_slot_field_var 1 SKIP); b=$(exit_slot_field_var 1 SKIP_CERT); c=$(exit_slot_field_var 2 SKIP_CERT)
+  echo "$a|$b|$c" ) 2>/dev/null )
+[[ "$_s481" == "EXIT_SKIP_CERT|EXIT_SKIP_CERT|EXIT2_SKIP_CERT" ]] \
+    && ok "48.1 槽 1 同时接受 SKIP / SKIP_CERT" || bad "48.1 槽 1 SKIP_CERT 映射为空（保存会崩）" "$_s481"
+
+# 48.2 exit_save_slot 对槽 1 与槽 2 都能落 skip 且不报错
+_e48=$(mktemp); printf 'VL_UUID="11111111-1111-1111-1111-111111111111"\n' > "$_e48"
+_c48="$TMPD/c48.json"; python3 - "$_c48" <<'PYEOF'
+import json,sys
+json.dump({"log":{"level":"warn"},"inbounds":[{"type":"vless","tag":"vless-reality-in","listen_port":443,"users":[{"uuid":"11111111-1111-1111-1111-111111111111"}],"tls":{"enabled":True}}],"outbounds":[{"type":"direct","tag":"direct"}]},open(sys.argv[1],"w"))
+PYEOF
+_s482=$( ( source "$TARGET" >/dev/null 2>&1
+  ENV_FILE="$_e48"; CONF_DIR="$TMPD"; CONF_FILE="$_c48"
+  apply_exit_reload() { return 0; }
+  exit_save_slot 1 h1.example.com 8443 p1 h1.example.com SG1 2053 2054 true 2>/dev/null; r1=$?
+  exit_save_slot 2 h2.example.com 8443 p2 h2.example.com SG2 2083 2084 false 2>/dev/null; r2=$?
+  echo "r1=$r1/$EXIT_SKIP_CERT r2=$r2/$EXIT2_SKIP_CERT" ) 2>/dev/null )
+[[ "$_s482" == "r1=0/true r2=0/false" ]] \
+    && ok "48.2 槽 1/槽 2 保存 skip 均生效且不崩" || bad "48.2 保存 skip 失败" "$_s482"
+rm -f "$_e48"
+
+# 48.3 裸 IP 派生对槽 1 也生效（原实现漏在 else 分支里）
+_s483=$( ( source "$TARGET" >/dev/null 2>&1
+  ENV_FILE="$_e48"
+  EXIT_TYPE="hy2"; EXIT_HY_SERVER="192.0.2.10"; EXIT_HY_PORT="8443"
+  EXIT_HY_PASS="p"; EXIT_HY_SNI="192.0.2.10"; EXIT_SKIP_CERT="false"; EXIT_LABEL="T"
+  exit_slot_env 1; echo "$SE_SKIP" ) 2>/dev/null )
+[[ "$_s483" == "true" ]] && ok "48.3 槽 1 裸 IP 自动关证书校验" || bad "48.3 槽 1 未派生 skip" "$_s483"
+
+# 48.4 新增/编辑出口不再泄漏 _sk / skip_flag 等临时变量到全局
+_s484=$( ( source "$TARGET" >/dev/null 2>&1
+  unset _sk _skd skip_flag 2>/dev/null
+  declare -F exit_add >/dev/null && echo "$(grep -c 'local .*_sk=' "$TARGET")"
+) 2>/dev/null )
+[[ "$_s484" -ge 2 ]] && ok "48.4 exit_add/exit_edit 已把 _sk/skip_flag 声明为 local" \
+    || bad "48.4 临时变量未 local 化（会污染全局）" "$_s484"
 
 rm -rf "$SB46"
 

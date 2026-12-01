@@ -2685,14 +2685,14 @@ exit_slot_env() {
         _v="EXIT${n}_PASS";      SE_PASS="${!_v:-}"
         _v="EXIT${n}_SNI";       SE_SNI="${!_v:-}"
         _v="EXIT${n}_SKIP_CERT"; SE_SKIP="${!_v:-false}"
-        # 渲染期派生：落点 SNI 是裸 IP ⇒ 对方必然用自签证书，校验必须关掉。
-        # 不依赖 env 里的 SKIP_CERT 是否被正确写入（UI 保存路径曾把它写丢）。
-        if [[ "$SE_SNI" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then SE_SKIP="true"; fi
         _v="EXIT${n}_LABEL";     SE_LABEL="${!_v:-EXIT${n}}"
         _v="EXIT${n}_ENTRY_VL";  SE_ENTRY_VL="${!_v:-}"
         _v="EXIT${n}_ENTRY_HY";  SE_ENTRY_HY="${!_v:-}"
         [[ -n "$SE_SERVER" ]] && SE_TYPE="hy2"
     fi
+    # 渲染期派生（槽 1..5 统一）：落点 SNI 是裸 IP ⇒ 对方必然用自签证书，校验必须关掉。
+    # 不依赖 env 里的 SKIP_CERT 是否被正确写入（UI 保存路径曾把它写丢）。
+    if [[ "$SE_SNI" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then SE_SKIP="true"; fi
     SE_UUID="$(exit_slot_get "$n" UUID)"
     SE_PW="$(exit_slot_get "$n" PW)"
 }
@@ -3802,7 +3802,7 @@ exit_slot_field_var() {
             PORT)     printf 'EXIT_HY_PORT' ;;
             PASS)     printf 'EXIT_HY_PASS' ;;
             SNI)      printf 'EXIT_HY_SNI' ;;
-            SKIP)     printf 'EXIT_SKIP_CERT' ;;
+            SKIP|SKIP_CERT) printf 'EXIT_SKIP_CERT' ;;
             LABEL)    printf 'EXIT_LABEL' ;;
             ENTRY_VL) printf 'EXIT_ENTRY_VL' ;;
             ENTRY_HY) printf 'EXIT_ENTRY_HY' ;;
@@ -3908,7 +3908,7 @@ exit_save_slot() {
 }
 
 exit_add() {
-    local n srv prt pw sni lbl evl ehy dvl dhy mode="" url="" _imp="" _k _v _ans=""
+    local n srv prt pw sni lbl evl ehy dvl dhy mode="" url="" _imp="" _k _v _ans="" _sk="" skip_flag=""
     if ! n=$(exit_next_free_slot); then
         echo -e "${YELLOW}已达上限 ${EXIT_SLOTS_MAX} 个出口，请先删除一个${PLAIN}"
         read -r -p "按回车返回..." _ || true
@@ -3965,7 +3965,7 @@ exit_add() {
     read -r evl ehy <<< "$(exit_slot_default_ports "$n")"
 
     if exit_save_slot "$n" "$srv" "$prt" "$pw" "$sni" "$lbl" "$evl" "$ehy" "$skip_flag"; then
-        echo -e "${GREEN}✓ 出口 ${n} 已保存（Hysteria2 → ${srv}:${prt}，入口共用 443/8443）${PLAIN}"
+        echo -e "${GREEN}✓ 出口 ${n} 已保存（Hysteria2 → ${srv}:${prt}，入口共用 ${VL_PORT:-443}/${HY_PORT:-8443}）${PLAIN}"
         report_exit_health "$n"
     else
         echo -e "${RED}✗ 应用失败${PLAIN}"
@@ -3974,7 +3974,7 @@ exit_add() {
 }
 
 exit_edit() {
-    local n srv prt pw sni lbl evl ehy dvl dhy _ans=""
+    local n srv prt pw sni lbl evl ehy dvl dhy _ans="" _sk="" _skd="" skip_flag=""
     n=$(exit_pick_slot) || return 0
     exit_slot_env "$n"
     srv="$SE_SERVER"; prt="$SE_PORT"; pw="$SE_PASS"; sni="$SE_SNI"

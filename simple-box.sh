@@ -1339,7 +1339,7 @@ emit_nodes() {
     done
     for n in $(exit_active_slots); do
         exit_slot_env "$n"
-        exit_slot_creds "$n"
+        exit_slot_creds "$n" || return 1
         _label="$SE_LABEL"
         # proto_proxy / proto_link 读的是动态作用域里的 user_uuid / hy_password
         user_uuid="$SE_UUID"
@@ -2694,11 +2694,21 @@ exit_slot_env() {
     SE_PW="$(exit_slot_get "$n" PW)"
 }
 
+# 读 env 里的单键值；不存在时输出空串并返回 1
+env_get_kv() {
+    local k="$1"
+    [[ -n "${ENV_FILE:-}" && -f "$ENV_FILE" ]] || { printf ''; return 1; }
+    awk -v k="$k" 'index($0, k "=")==1 { v=$0; sub(/^[^=]*=/,"",v); gsub(/^"|"$/,"",v); print v; exit }' "$ENV_FILE"
+}
+
 # 单键写回 env（原子）。槽凭据必须「生成即落盘」：否则配置渲染与订阅渲染
 # 各自调用一次 exit_slot_creds，会各生成一套，服务端与客户端凭据对不上。
 env_put_kv() {
     local k="$1" v="$2" tmp
-    [[ -n "${ENV_FILE:-}" && -f "$ENV_FILE" ]] || return 0
+    [[ -n "${ENV_FILE:-}" && -f "$ENV_FILE" ]] || {
+        echo -e "${RED}env_put_kv: ENV_FILE 未设置或不存在，凭据无法落盘（${k}）${PLAIN}" >&2
+        return 1
+    }
     tmp=$(mktemp "${ENV_FILE}.tmp.XXXXXX") || return 1
     awk -v k="$k" -v v="$v" '
         BEGIN { done = 0 }
@@ -2715,15 +2725,27 @@ env_put_kv() {
 exit_slot_creds() {
     local n="${1:-1}" u pw
     u=$(exit_slot_get "$n" UUID); pw=$(exit_slot_get "$n" PW)
+    local _k
     if [[ -z "$u" ]]; then
         u=$(cat /proc/sys/kernel/random/uuid 2>/dev/null || python3 -c 'import uuid;print(uuid.uuid4())')
+        _k=$(exit_slot_field_var "$n" UUID)
+        env_put_kv "$_k" "$u" || return 1
+        # 回读：写没写进去只有文件说了算，不能信返回值
+        [[ "$(env_get_kv "$_k")" == "$u" ]] || {
+            echo -e "${RED}槽 ${n} 的 UUID 未能写入 env（${_k}），已中止，避免配置与订阅各生成一套${PLAIN}" >&2
+            return 1
+        }
         exit_slot_set "$n" UUID "$u"
-        env_put_kv "$(exit_slot_field_var "$n" UUID)" "$u"
     fi
     if [[ -z "$pw" ]]; then
         pw=$(openssl rand -hex 12 2>/dev/null || od -An -tx1 -N12 /dev/urandom | tr -d ' \n')
+        _k=$(exit_slot_field_var "$n" PW)
+        env_put_kv "$_k" "$pw" || return 1
+        [[ "$(env_get_kv "$_k")" == "$pw" ]] || {
+            echo -e "${RED}槽 ${n} 的密码未能写入 env（${_k}），已中止${PLAIN}" >&2
+            return 1
+        }
         exit_slot_set "$n" PW "$pw"
-        env_put_kv "$(exit_slot_field_var "$n" PW)" "$pw"
     fi
     SE_UUID="$u"; SE_PW="$pw"
 }
@@ -2763,7 +2785,7 @@ apply_exit_config() {
     (
         umask 077
         for n in "${slots[@]}"; do
-            exit_slot_env "$n"; exit_slot_creds "$n"
+            exit_slot_env "$n"; exit_slot_creds "$n" || exit 1
             printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
                 "$n" "$SE_SERVER" "$SE_PORT" "$SE_PASS" "$SE_SNI" "$SE_SKIP" \
                 "$SE_UUID" "$SE_PW"

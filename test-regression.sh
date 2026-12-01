@@ -2710,11 +2710,15 @@ grep -q 'uuid_ok=True' <<<"$_out46" \
     && ok "46.4 每个 user 的 uuid 互不相同" || bad "46.4 user uuid 出现重复" "$_out46"
 
 # 46.5 凭据幂等：连续两次不换值
-_id46=$( ( cd "$SB46" && EXIT_UUID="" EXIT_HY_PW="" bash -c '
-  source "'"$TARGET"'"
+# 幂等的前提是凭据能落盘：给一份真实 env，缺 ENV_FILE 现在会 fail-closed（见 46.11）
+_id46env=$(mktemp); printf 'EXIT_VL_UUID=""\nEXIT_HY_PW=""\n' > "$_id46env"
+_id46=$( ( cd "$SB46" && bash -c '
+  source "$1"; ENV_FILE="$2"          # 必须先 source：脚本加载时会重置 ENV_FILE
+  unset EXIT_VL_UUID EXIT_HY_PW
   exit_slot_creds 1; a="$SE_UUID/$SE_PW"
   exit_slot_creds 1; b="$SE_UUID/$SE_PW"
-  [ "$a" = "$b" ] && echo same || echo changed' ) 2>/dev/null )
+  [ -n "$a" ] && [ "$a" = "$b" ] && echo same || echo changed' _ "$TARGET" "$_id46env" ) 2>/dev/null )
+rm -f "$_id46env"
 [[ "$_id46" == "same" ]] && ok "46.5 槽凭据生成后重跑不变（幂等）" \
     || bad "46.5 槽凭据每次重跑都会被轮换" "$_id46"
 
@@ -2806,6 +2810,48 @@ if grep -q 'vless-reality-in 3 3' "$SB46/dup46" && grep -q 'hy2-in 3 3' "$SB46/d
 else
     bad "46.7 重复 apply 出现重名 user" "$(tr '\n' ' ' < "$SB46/dup46")"
 fi
+
+# 46.10 跨渲染一致性：env 缺凭据起步，连续渲染两次 → config 字节相同，且与 env 逐槽相等
+_e46b=$(mktemp); printf 'VL_UUID="11111111-1111-1111-1111-111111111111"\n' > "$_e46b"
+_c46b="$SB46/cfg46b.json"
+render46b() {
+  ( source "$TARGET" >/dev/null 2>&1
+    ENV_FILE="$_e46b"; CONF_FILE="$_c46b"
+    unset EXIT_VL_UUID EXIT_HY_PW EXIT3_VL_UUID EXIT3_HY_PW
+    EXIT_TYPE="hy2"; EXIT_HY_SERVER="isif.example.com"; EXIT_HY_PORT="8443"
+    EXIT_HY_PASS="p1"; EXIT_HY_SNI="isif.example.com"; EXIT_LABEL="ISIF"
+    EXIT3_SERVER="sg.example.com"; EXIT3_PORT="8443"; EXIT3_PASS="p3"
+    EXIT3_SNI="sg.example.com"; EXIT3_LABEL="SG3"
+    apply_exit_config
+  ) >/dev/null 2>&1
+}
+mk46cfg "$_c46b"; render46b; cp "$_c46b" "$SB46/r1.json"
+mk46cfg "$_c46b"; render46b; cp "$_c46b" "$SB46/r2.json"
+python3 - "$SB46/r2.json" "$_e46b" > "$SB46/creds46" <<'PYEOF'
+import json, re, sys
+cfg = json.load(open(sys.argv[1]))
+env = dict(re.findall(r'^([A-Z0-9_]+)="(.*)"$', open(sys.argv[2]).read(), re.M))
+users = {u.get("name") or "base": u for u in [x for x in cfg["inbounds"] if x["tag"] == "vless-reality-in"][0]["users"]}
+bad = []
+for name, key in (("exit1", "EXIT_VL_UUID"), ("exit3", "EXIT3_VL_UUID")):
+    if users.get(name, {}).get("uuid") != env.get(key):
+        bad.append(name)
+print("match" if not bad else "mismatch:" + ",".join(bad))
+PYEOF
+if diff -q "$SB46/r1.json" "$SB46/r2.json" >/dev/null 2>&1 && [[ "$(cat "$SB46/creds46")" == "match" ]]; then
+    ok "46.10 连续两次渲染 config 一致，且与 env 凭据相等"
+else
+    bad "46.10 跨渲染凭据不一致（config 与 env 会各生成一套）" "$(cat "$SB46/creds46")"
+fi
+rm -f "$_e46b"
+
+# 46.11 fail-closed：ENV_FILE 缺失时凭据落不了盘，必须报错而不是"成功"继续渲染
+_fc46=$( ( source "$TARGET" >/dev/null 2>&1
+  ENV_FILE=""
+  unset EXIT_VL_UUID EXIT_HY_PW
+  exit_slot_creds 1 >/dev/null 2>&1 && echo leaked || echo closed ) 2>/dev/null )
+[[ "$_fc46" == "closed" ]] && ok "46.11 env 不可写时凭据生成 fail-closed" \
+    || bad "46.11 env 不可写却继续生成凭据（会与配置各生成一套）" "$_fc46"
 
 rm -rf "$SB46"
 

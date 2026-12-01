@@ -1486,7 +1486,8 @@ _ps_all=$(grep -c 'PROTO_SET="' "$TARGET")
 _ps_ask=$(awk '/^ask_proto_set\(\) \{/,/^}/' "$TARGET" | grep -c 'PROTO_SET="')
 _ps_write=$(awk '/^write_env_config\(\) \{/,/^}/' "$TARGET" | grep -c 'PROTO_SET="')
 # +1 = 文件顶部的默认值（PROTO_SET="${PROTO_SET:-reality hy2}"，load_env 会覆盖它）
-if [[ "$_ps_all" -eq $(( _ps_ask + _ps_write + 1 )) && "$_ps_ask" -ge 3 && "$_ps_write" -ge 1 ]]; then
+# 逐协议勾选后向导里只剩一处赋值（PROTO_SET="$sel"），断言改为 >=1
+if [[ "$_ps_all" -eq $(( _ps_ask + _ps_write + 1 )) && "$_ps_ask" -ge 1 && "$_ps_write" -ge 1 ]]; then
     ok "27.1 PROTO_SET 只由安装向导与 write_env_config 赋值（${_ps_all} 处）"
 else
     bad "27.1 运行期仍在改协议集合" "全脚本 ${_ps_all} 处，向导 ${_ps_ask}，落库 ${_ps_write}"

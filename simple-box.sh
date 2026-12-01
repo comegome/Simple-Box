@@ -1947,27 +1947,30 @@ detect_public_ip() {
 
 # 安装向导第一问：装哪些协议。结果写进 PROTO_SET（安装期常量）。
 # 重装时默认沿用 env 里现有集合；stdin 关闭时返回 1，由调用方中止安装。
+# 逐协议勾选：加第 3/4 个协议时不用碰这里，只要 PROTOCOLS 里有它
 ask_proto_set() {
-    local def="1" opt=""
-    case "${PROTO_SET:-reality hy2}" in
-        reality) def="2" ;;
-        hy2)     def="3" ;;
-    esac
-    echo -e " 1. Reality + Hysteria2"
-    echo -e " 2. 只装 Reality"
-    echo -e " 3. 只装 Hysteria2"
+    local p ans sel="" cur="${PROTO_SET:-}"
     echo -e "${GRAY} 集合装完即固定：以后要增删协议只能重跑安装，客户端需重取订阅${PLAIN}"
-    while true; do
-        ask "请输入选项 [默认: ${def}]: " opt
+    for p in $PROTOCOLS; do
+        local def="n" hint="Y/n"
+        if [[ -n "$cur" ]]; then
+            [[ " $cur " == *" $p "* ]] && def="y"
+        else
+            def="y"                      # 全新安装：默认全选
+        fi
+        [[ "$def" == "y" ]] || hint="y/N"
+        ask "启用 $(proto_human "$p")？[${hint}]: " ans
         [[ "${ASK_EOF:-0}" == "1" ]] && return 1
-        opt=$(trim_string "$opt"); opt="${opt:-$def}"
-        case "$opt" in
-            1) PROTO_SET="reality hy2"; return 0 ;;
-            2) PROTO_SET="reality"; return 0 ;;
-            3) PROTO_SET="hy2"; return 0 ;;
-            *) echo -e "${RED}无效选项，请输入 1-3${PLAIN}" ;;
-        esac
+        ans=$(trim_string "$ans"); ans="${ans:-$def}"
+        [[ "$ans" =~ ^[Yy] ]] && sel="$sel $p"
     done
+    sel=$(trim_string "$sel")
+    if [[ -z "$sel" ]]; then
+        echo -e "${RED}至少要启用一个协议${PLAIN}"
+        return 1
+    fi
+    PROTO_SET="$sel"
+    return 0
 }
 
 install_node() {

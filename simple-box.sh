@@ -1328,6 +1328,7 @@ generate_full_client_config() {
     fi
 
     mkdir -p "${WEB_DIR}/${token}" || return 1
+    ensure_template || true
 
     ensure_renderer || return 1
     local n
@@ -1458,7 +1459,7 @@ reinstall_with_latest() {
 # ---------------------------------------------------------------- 渲染层
 # config.json 与三份订阅产物全部由 render.py 从 env.conf 派生：Bash 只写状态，
 # 不再拼 JSON / YAML，也不再有「位置参数 + heredoc + 事后补丁」这条链。
-RENDER_PY_MD5="8f55e8ad8523a90d757075b8d2e71d8f"
+RENDER_PY_MD5="5c838b0fbf72c66ced5c99723646b8f9"
 
 render_py_path() {
     printf '%s/%s' "$(dirname "$CONF_FILE")" "render.py"
@@ -1498,7 +1499,9 @@ class Env:
     def __init__(self, path):
         self.path = pathlib.Path(path)
         raw = self.path.read_text()
-        self.kv = dict(re.findall(r'^([A-Z0-9_]+)="(.*)"$', raw, re.M))
+        pairs = re.findall(r'^([A-Z0-9_]+)="(.*)"$', raw, re.M)
+        # 反转义 _env_dq 的四种转义；否则密码里的 " 和 $ 会带着反斜杠进配置
+        self.kv = {k: re.sub(r'\\([\\"$`])', r'\1', v) for k, v in pairs}
 
     def get(self, key, default=""):
         return self.kv.get(key, default)
@@ -1607,7 +1610,7 @@ def proxy_block(env, proto, name, port, slot=None):
             f"    type: hysteria2\n"
             f"    server: {srv}\n"
             f"    port: {port}\n"
-            f'    password: "{pw}"\n'
+            f'    password: {json.dumps(pw, ensure_ascii=False)}\n'
             f"    sni: {env.get('HY_DOMAIN') or srv}\n"
             f"    skip-cert-verify: {skip}\n")
 
@@ -1632,7 +1635,7 @@ def node_port(env, proto):
 def render_subscriptions(env, web_root, template_path):
     token = env.get("SUB_TOKEN")
     prefix = env.get("NODE_PREFIX")
-    provs = env.protocols()
+    provs = [p for p in env.protocols() if node_port(env, p)]
     slots = env.active_slots()
     outdir = pathlib.Path(web_root) / token
     outdir.mkdir(parents=True, exist_ok=True)
@@ -1761,22 +1764,37 @@ RENDER_PY_EOF
 
 # overlay_env KEY=VAL ...：把若干键覆盖到 env.conf 的临时副本，输出副本路径。
 overlay_env() {
-    local out; out="$(dirname "$CONF_FILE")/.env.overlay.$$"
-    python3 - "$ENV_FILE" "$out" "$@" <<'PY'
+    local pairf out k v
+    # 覆盖键值先过 _env_dq 转义，再交给 python 写文件：既不进 argv（/proc/<pid>/cmdline），
+    # 也不会把 $(...) 这类内容原样落进 env.conf（下次 load_env 会执行）。
+    pairf=$(mktemp "$(dirname "$CONF_FILE")/.env.pairs.XXXXXX") || return 1
+    chmod 600 "$pairf" 2>/dev/null
+    TMP_CLEANUP+=("$pairf")
+    for v in "$@"; do
+        printf '%s=%s\n' "${v%%=*}" "$(_env_dq "${v#*=}")"
+    done > "$pairf" || { rm -f "$pairf"; return 1; }
+
+    out=$(mktemp "$(dirname "$CONF_FILE")/.env.overlay.XXXXXX") || { rm -f "$pairf"; return 1; }
+    chmod 600 "$out" 2>/dev/null
+    TMP_CLEANUP+=("$out")
+    python3 - "$ENV_FILE" "$out" "$pairf" <<'PY'
 import pathlib, re, sys
-src, out, pairs = sys.argv[1], sys.argv[2], sys.argv[3:]
+src, out, pairf = sys.argv[1], sys.argv[2], sys.argv[3]
 p = pathlib.Path(src)
 txt = p.read_text() if p.exists() else ""
-for item in pairs:
-    k, v = item.split("=", 1)
-    line = f'{k}="{v}"'
-    if re.search(rf"^{re.escape(k)}=", txt, re.M):
-        txt = re.sub(rf"^{re.escape(k)}=.*$", lambda m: line, txt, count=1, flags=re.M)
+for line in pathlib.Path(pairf).read_text().splitlines():
+    if not line.strip():
+        continue
+    k, v = line.split("=", 1)          # v 已由 _env_dq 转义，原样入文件
+    new_line = f'{k}="{v}"'
+    if any(l.startswith(k + "=") for l in txt.splitlines()):
+        txt = re.sub(rf"^{re.escape(k)}=.*$", lambda m: new_line, txt, count=1, flags=re.M)
     else:
-        txt = txt.rstrip("\n") + "\n" + line + "\n"
+        txt = txt.rstrip("\n") + "\n" + new_line + "\n"
 pathlib.Path(out).write_text(txt)
 PY
-    [[ -f "$out" ]] || return 1
+    rm -f "$pairf"
+    [[ -s "$out" ]] || return 1
     printf '%s' "$out"
 }
 
@@ -1809,6 +1827,26 @@ prepare_env() {
     local line
     while IFS= read -r line; do [[ -n "$line" ]] && kv+=("$line"); done < <(state_overlay_args)
     overlay_env "${kv[@]}" "$@"
+}
+
+# ensure_template：订阅模板缺失时补齐。模板决定 TUN/DNS/Sniffer/分流，
+# 缺了会让订阅退化成只有 mixed-port 的空壳（渲染器有兜底，但那是降级不是正常路径）。
+ensure_template() {
+    [[ -n "${TEMPLATE_FILE:-}" ]] || return 0
+    [[ -f "$TEMPLATE_FILE" ]] && return 0
+    mkdir -p "$(dirname "$TEMPLATE_FILE")" 2>/dev/null || true
+    local script_dir=""
+    if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+        script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    fi
+    if [[ -n "$script_dir" && -f "${script_dir}/template.yaml" ]]; then
+        cp -f "${script_dir}/template.yaml" "$TEMPLATE_FILE" 2>/dev/null || true
+    fi
+    if [[ ! -f "$TEMPLATE_FILE" ]]; then
+        curl -fsSL https://raw.githubusercontent.com/comegome/Simple-Box/main/template.yaml \
+            -o "$TEMPLATE_FILE" 2>/dev/null || true
+    fi
+    [[ -f "$TEMPLATE_FILE" ]]
 }
 
 # render_env [KEY=VAL ...]：重建 config.json；RENDER_WEB 非空时连订阅一起。
@@ -2881,7 +2919,7 @@ hydrate_exit_vars() {
 persist_exit_vars() {
     [[ -n "${ENV_FILE:-}" ]] || return 0
     [[ -f "$ENV_FILE" ]] || return 0
-    local n f v changed=0
+    local n f v
     local -a ovr=()
     for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
         for f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW; do
@@ -2890,10 +2928,16 @@ persist_exit_vars() {
         done
     done
     [[ ${#ovr[@]} -gt 0 ]] || return 0
-    local tmp; tmp=$(overlay_env "${ovr[@]}") || return 1
-    cmp -s "$tmp" "$ENV_FILE" || { cat "$tmp" > "$ENV_FILE"; changed=1; }
-    rm -f "$tmp"
-    return 0
+    local ov tmp rc
+    ov=$(overlay_env "${ovr[@]}") || return 1
+    cmp -s "$ov" "$ENV_FILE" && { rm -f "$ov"; return 0; }
+    # 同目录 mktemp(0600) + mv：中途打断时 env.conf 保持完整，权限也不会掉
+    tmp=$(mktemp "${ENV_FILE}.tmp.XXXXXX") || { rm -f "$ov"; return 1; }
+    TMP_CLEANUP+=("$tmp")
+    cat "$ov" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$ENV_FILE"
+    rc=$?
+    rm -f "$ov"
+    return $rc
 }
 
 _builtin_digest() {

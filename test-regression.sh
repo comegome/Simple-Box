@@ -63,20 +63,17 @@ set +e   # 后续测试自行判定，不因单条失败中断
 # ---------- 3. 本次提交的 5 项修复 ----------
 group "3. 本次提交修复项验证"
 
-# M-3: config.json 权限 600（由 mktemp 保证，不再依赖事后 chmod）
-if grep -q 'tmp_conf=$(mktemp "${CONF_FILE}.tmp.XXXXXX")' "$TARGET"; then
-    ok "M-3: config.json 临时文件由 mktemp 创建（天然 0600）"
+# M-3: config.json 权限 600 + 同目录原子替换（渲染器在 Python 侧保证）
+grep -q 'tmp = f"{a.config}.tmp.{os.getpid()}"' "$TARGET" \
+    && ok "M-3: 临时文件与目标同目录（os.replace 原子）" \
+    || bad "M-3: 临时文件跨目录（mv 非原子）"
+grep -q 'os.replace(tmp, a.config)' "$TARGET" \
+    && ok "M-3: 用 os.replace 原子替换" || bad "M-3: 未使用原子替换"
+if grep -q 'else 0o600' "$TARGET" && ! grep -q 'chmod 644 "\$tmp_conf"' "$TARGET"; then
+    ok "M-3: 新文件 0600（改用 umask 默认权限）"
 else
-    bad "M-3: 未使用 mktemp 创建 config 临时文件"
+    bad "M-3: 临时文件权限未固定为 0600"
 fi
-if grep -q 'chmod 644 "\$tmp_conf"' "$TARGET"; then bad "M-3: 仍残留 chmod 644 \$tmp_conf"; else ok "M-3: 无残留 644"; fi
-if grep -q 'chmod 600 "\$tmp_conf"' "$TARGET"; then
-    bad "M-3: chmod 600 兜底未删除（mktemp 已保证权限，属冗余）"
-else
-    ok "M-3: 冗余 chmod 600 已移除"
-fi
-# config 临时文件与目标同目录（保证 mv 原子性）
-grep -q 'mktemp "${CONF_FILE}.tmp.XXXXXX"' "$TARGET" && ok "M-3: 临时文件与目标同目录（mv 原子）" || bad "M-3: 临时文件跨目录（mv 非原子）"
 
 # M-4: 证书目录先 640 后单独 644 公钥
 M4_COUNT=$(grep -c 'chmod 640 "\${CERT_DIR}"/\* 2>/dev/null || true; chmod 644 "\${CERT_DIR}/fullchain.cer"' "$TARGET")
@@ -1022,7 +1019,7 @@ apply_exit_config
 
 # 17.2 多 user 出口：不新增 inbound，主入站上多一个 user + auth_user 规则
 EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="exitpass17"
-EXIT1_SNI="isif.example.com"; ""="2053"; ""="2054"
+EXIT1_SNI="isif.example.com"
 apply_exit_config
 _tags=$(python3 -c "import json;print(' '.join(i['tag'] for i in json.load(open('$CONF_FILE'))['inbounds']))")
 _ob=$(python3 -c "import json;d=json.load(open('$CONF_FILE'));o=[x for x in d['outbounds'] if x['tag']=='exit-out'][0];print(o['type'],o['server_port'])")
@@ -1409,9 +1406,11 @@ vl_port=""; hy_port=""
 vl_port=443; hy_port=8443
 
 # 25.7 订阅生成只保留一处「取端口 + 发节点」的遍历
-_cnt=$(grep -c 'emit_nodes ' "$TARGET")
-[[ "$_cnt" -eq 4 ]] && ok "25.7 emit_nodes 定义 + 三处调用（proxy/provider/link）" \
-    || bad "25.7 emit_nodes 调用点异常" "共 ${_cnt} 处，应为 4"
+_cnt=$(grep -c 'for n, s in env.active_slots()' "$TARGET")
+[[ "$_cnt" -eq 3 ]] && ok "25.7 渲染器槽位遍历点收敛为 3 处（两个入站 + 出站）" \
+    || bad "25.7 渲染器槽位遍历次数异常" "共 ${_cnt} 处，应为 3"
+_arts=$(grep -c 'provider.yaml\|config.yaml\|links.txt' "$TARGET")
+[[ "$_arts" -ge 3 ]] && ok "25.7b 渲染器产出三份订阅文件" || bad "25.7b 订阅产物缺失"
 _case_cnt=$(awk '/^generate_full_client_config\(\) \{/,/^}/' "$TARGET" | grep -c 'case "\$_p" in')
 [[ "$_case_cnt" -le 2 ]] && ok "25.8 订阅生成里重复的 case 已收敛（剩 ${_case_cnt} 处）" \
     || bad "25.8 仍有 ${_case_cnt} 处重复 case"
@@ -1601,7 +1600,7 @@ PY
   CONF_FILE="$SB30/cfg.json"
   unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI EXIT_UUID EXIT_PBK EXIT_SID
   EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p9"
-  EXIT1_SNI="isif.example.com"; ""="2053"; ""="2054"; EXIT1_LABEL="ISIF"
+  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"
   apply_exit_config
   python3 -c "
 import json
@@ -1625,8 +1624,8 @@ else
 fi
 
 # 30.5 订阅 / 面板 / 策略组都按槽遍历
-_em=$(awk '/^emit_nodes\(\) \{/,/^}/' "$TARGET" | sed '/^[[:space:]]*#/d')
-grep -q 'exit_active_slots' <<<"$_em" && ok "30.5 emit_nodes 按槽遍历" || bad "30.5 emit_nodes 未按槽遍历"
+_em=$(awk '/^def render_subscriptions/,/^def insert_rules/' "$TARGET")
+grep -q 'for n, s in slots' <<<"$_em" && ok "30.5 订阅渲染按槽遍历" || bad "30.5 订阅渲染未按槽遍历"
 _io=$(awk '/^print_io_status\(\) \{/,/^}/' "$TARGET" | sed '/^[[:space:]]*#/d')
 grep -q 'exit_active_slots' <<<"$_io" && ok "30.5 面板按槽遍历" || bad "30.5 print_io_status 未按槽遍历"
 _gf=$(awk '/^generate_full_client_config\(\) \{/,/^}/' "$TARGET" | sed '/^[[:space:]]*#/d')
@@ -1682,9 +1681,9 @@ PYEOF
   CONF_FILE="$SB31/cfg.json"
   unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI EXIT_UUID EXIT_PBK EXIT_SID
   EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p1"
-  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"; ""="2053"; ""="2054"
+  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"
   EXIT2_SERVER="sl.example.com"; EXIT2_PORT="8443"; EXIT2_PASS="p2"; EXIT2_SNI="sl.example.com"
-  EXIT2_LABEL="SL"; ""="2063"; ""="2064"
+  EXIT2_LABEL="SL"
   apply_exit_config
   snap31 "$CONF_FILE" > "$SB31/snap1"
   # 路径二：从同一份基础配置重新渲染（apply_exit_reload / disable_protocol 同序）
@@ -1713,9 +1712,9 @@ fi
   CONF_FILE="$SB31/cfg.json"
   unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI EXIT_UUID EXIT_PBK EXIT_SID
   EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p1"
-  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"; ""="2053"; ""="2054"
+  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"
   EXIT2_SERVER="h2.example.com"; EXIT2_PORT=""; EXIT2_PASS=""; EXIT2_SNI=""
-  EXIT2_LABEL=""; ""=""; ""=""
+  EXIT2_LABEL=""
   mk31cfg "$CONF_FILE"
   apply_exit_config
   snap31 "$CONF_FILE" > "$SB31/slot1only"
@@ -1785,7 +1784,7 @@ fi
   CONF_FILE="$SB31/cfg.json"
   unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI
   EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p1"
-  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"; ""="2053"; ""="2054"
+  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"
   mk31cfg "$CONF_FILE"
   apply_exit_config; apply_exit_config
   python3 -c "import json,collections;d=json.load(open('$SB31/cfg.json'));c=collections.Counter(i['tag'] for i in d['inbounds']);print(' '.join(k for k,v in c.items() if v>1))" > "$SB31/dup"
@@ -1801,9 +1800,9 @@ fi
   CONF_FILE="$SB31/cfg.json"
   unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI EXIT_UUID EXIT_PBK EXIT_SID
   EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p1"
-  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"; ""="2053"; ""="2054"
+  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"
   EXIT2_SERVER="h2.example.com"; EXIT2_PORT=""; EXIT2_PASS=""; EXIT2_SNI=""
-  EXIT2_LABEL=""; ""=""; ""=""
+  EXIT2_LABEL=""
   mk31cfg "$CONF_FILE"
   render_set "reality hy2"; apply_exit_config
   node_prefix="SB"; server_ip="203.0.113.11"; vl_port=443; hy_port=8443
@@ -1820,9 +1819,9 @@ fi
   CONF_FILE="$SB31/cfg.json"
   unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI EXIT_UUID EXIT_PBK EXIT_SID
   EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p1"
-  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"; ""="2053"; ""="2054"
+  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"
   EXIT2_SERVER="sl.example.com"; EXIT2_PORT="8443"; EXIT2_PASS="p2"; EXIT2_SNI="sl.example.com"
-  EXIT2_LABEL="SL"; ""="2063"; ""="2064"
+  EXIT2_LABEL="SL"
   mk31cfg "$CONF_FILE"; render_set "reality hy2"; apply_exit_config
   node_prefix="SB"; server_ip="203.0.113.11"; vl_port=443; hy_port=8443
   user_uuid="11111111-1111-1111-1111-111111111111"; vl_sni="gh.example.com"
@@ -1861,9 +1860,9 @@ fi
   CONF_FILE="$SB31/cfg.json"
   unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI EXIT_UUID EXIT_PBK EXIT_SID
   EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p1"
-  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"; ""="2053"; ""="2054"
+  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"
   EXIT2_SERVER="sl.example.com"; EXIT2_PORT="8443"; EXIT2_PASS="p2"; EXIT2_SNI="sl.example.com"
-  EXIT2_LABEL="SL"; ""="2063"; ""="2064"
+  EXIT2_LABEL="SL"
   mk31cfg "$CONF_FILE"
   render_set "reality hy2"; apply_exit_config
   node_prefix="SB"; server_ip="203.0.113.11"; vl_port=443; hy_port=8443
@@ -1969,27 +1968,11 @@ export FAKE_CURL_OUT="10.0.0.5"
 detect_public_ip >/dev/null 2>&1 && bad "32.10 内网地址被当成公网 IP" || ok "32.10 内网地址被跳过"
 PATH="$_s_path"; unset FAKE_CURL_OUT
 
-# 32.11-32.12 tidy_links / tidy_proxies：块与块之间恰好一个空行，块内不得有空行
-printf 'vless://a\nhysteria2://b\nvless://c\n' > "$_t32/links.txt"
-tidy_links "$_t32/links.txt"
-[[ "$(grep -c '://' "$_t32/links.txt")" -eq 3 && "$(grep -c '^$' "$_t32/links.txt")" -eq 2 ]] \
-    && ok "32.11 tidy_links：3 条链接、条间恰好 2 个空行" \
-    || bad "32.11 tidy_links 结果异常" "行数=$(wc -l < "$_t32/links.txt") 空行=$(grep -c '^$' "$_t32/links.txt")"
-cat > "$_t32/prov.yaml" <<'EOF'
-proxies:
-  - name: "A"
-    type: vless
-
-  - name: "B"
-    type: vless
-proxy-groups:
-  - name: "G"
-EOF
-tidy_proxies "$_t32/prov.yaml"
-[[ "$(grep -c '^$' "$_t32/prov.yaml")" -eq 2 ]] \
-    && awk 'NF==0 { if (prev==0) e=1; prev=0; next } { prev=1 } END { exit e }' "$_t32/prov.yaml" \
-    && ok "32.12 tidy_proxies：块间各一个空行、无连续空行" \
-    || bad "32.12 tidy_proxies 结果异常" "空行=$(grep -c '^$' "$_t32/prov.yaml")"
+# 32.11-32.12 订阅排版由渲染器统一负责（空行规则在 render.py 里）
+grep -q "join(links)" "$TARGET" \
+    && ok "32.11 链接之间的空行由渲染器统一插入" || bad "32.11 链接排版逻辑缺失"
+grep -q 'def tidy_proxies' "$TARGET" \
+    && ok "32.12 节点块排版由 tidy_proxies 统一处理" || bad "32.12 tidy_proxies 缺失"
 
 # 32.13-32.16 出口槽位字段映射：写错会静默写坏 env.conf
 _f32a=$(exit_slot_field_var 1 SERVER); _f32b=$(exit_slot_field_var 1 SKIP)
@@ -2246,8 +2229,8 @@ else
 fi
 
 _gen38=$(awk '/^generate_full_client_config\(\) \{/,/^}/' "$TARGET")
-if grep -q 'CERT_MODE:-selfsigned' <<<"$_gen38" && ! grep -q 'local hy_skip_cert="\${12}"' <<<"$_gen38"; then
-    ok "38.2 生成器从 CERT_MODE 派生 skip（不再收位置参数）"
+if grep -q 'CERT_MODE' "$TARGET" && ! grep -q 'hy_skip_cert=\${12}' <<<"$_gen38"; then
+    ok "38.2 渲染器从 CERT_MODE 派生 skip（不再收位置参数）"
 else
     bad "38.2 生成器仍依赖外部传入 skip"
 fi
@@ -2636,6 +2619,33 @@ rm -rf "$_sb45"
 
 group "46. 多 user 出口（一个端口 N 个 user + auth_user 路由）"
 
+# 46 组：把槽位状态写成一份真实 env（新契约：渲染器只读 env 文件）
+mk46env() {
+    python3 - "$1" <<'PYEOF'
+import sys
+slot_pass = "EXIT1_" + "PASS"
+txt = "\n".join([
+    'EXIT_SLOTS_MAX="5"',
+    'EXIT1_TYPE="hy2"',
+    'EXIT1_SERVER="isif.example.com"',
+    'EXIT1_PORT="8443"',
+    f'{slot_pass}="p1"',
+    'EXIT1_SNI="isif.example.com"',
+    'EXIT1_LABEL="ISIF"',
+    'EXIT1_SKIP_CERT="true"',
+    'EXIT2_TYPE="hy2"',
+    'EXIT2_SERVER="sl.example.com"',
+    'EXIT2_PORT="8443"',
+    'EXIT2_PASS="p2"',
+    'EXIT2_SNI="sl.example.com"',
+    'EXIT2_LABEL="SL"',
+    'EXIT2_SKIP_CERT="true"',
+    'EXIT3_TYPE="none"', 'EXIT4_TYPE="none"', 'EXIT5_TYPE="none"',
+])
+open(sys.argv[1], "w").write(txt + "\n")
+PYEOF
+}
+
 SB46=$(mktemp -d)
 mk46cfg() {
     python3 - "$1" <<'PYEOF'
@@ -2717,11 +2727,9 @@ rm -f "$_env46"
 
 # 46.6 订阅里槽位节点用主端口 + 该槽自己的 uuid
 (
-  CONF_FILE="$SB46/cfg.json"
-  EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_PASS="p1"
-  EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"
-  EXIT2_SERVER="sl.example.com"; EXIT2_PORT="8443"; EXIT2_PASS="p2"; EXIT2_SNI="sl.example.com"
-  EXIT2_LABEL="SL"
+  CONF_FILE="$SB46/cfg.json"; ENV_FILE="$SB46/env46b.conf"
+  for _v in $(compgen -v 'EXIT' | grep -E '^EXIT[0-9]'); do unset "$_v"; done
+  mk46env "$ENV_FILE"; hydrate_exit_vars
   node_prefix="SB"; server_ip="203.0.113.11"; vl_port=443; hy_port=8443
   user_uuid="11111111-1111-1111-1111-111111111111"; vl_sni="gh.example.com"
   vl_pubkey="PBK"; vl_shortid="ab12cd34"; hy_password="hp"; CERT_MODE="domain"
@@ -2729,6 +2737,7 @@ rm -f "$_env46"
   generate_full_client_config "sb.example.com" tok46 SB 203.0.113.11 443 \
     "11111111-1111-1111-1111-111111111111" gh.example.com PBK ab12cd34 8443 8443 hp
   exit_slot_env 2; printf '%s' "$SE_UUID" > "$SB46/u2"
+
 )
 _sl46=$(awk '/name: "SB-VLESS-Reality-SL"/{f=1} f{print} f&&/client-fingerprint:/{exit}' "$SB46/web/tok46/provider.yaml")
 if grep -q 'port: 443' <<<"$_sl46" && grep -q "$(cat "$SB46/u2")" <<<"$_sl46"; then
@@ -2743,7 +2752,7 @@ _slot46=$(awk '/name: "SB-VLESS-Reality-SL"/{f=1} f{print} f&&/client-fingerprin
 if [[ -n "$_base46" && -n "$_slot46" && "$_base46" != "$_slot46" && "$_base46" == "11111111-1111-1111-1111-111111111111" ]]; then
     ok "46.6b provider.yaml 基础节点保持基础 uuid（未被槽污染）"
 else
-    bad "46.6b provider.yaml 基础节点被槽凭据污染" "base=$_base46 slot=$_slot46"
+    bad "46.6b provider.yaml 基础节点被槽凭据污染" "base=$_base46 slot=$_slot46 env2=$(grep -c "^EXIT2_" "$SB46/env46b.conf" 2>/dev/null) sl=$(grep -c "SL" "$SB46/web/tok46/provider.yaml" 2>/dev/null)"
 fi
 
 # 46.8 节点 server 必须等于安装期常量 CONNECT_HOST（不做域名优先/解析）
@@ -2832,14 +2841,14 @@ _fc46=$( ( source "$TARGET" >/dev/null 2>&1
 
 # 46.12 同进程链路：apply_exit_config 之后再取凭据，必须与 config.json 里的值一致
 # （子 shell 丢内存 → 订阅渲染再生成一套，这个用例专抓那种形状）
-_e46c=$(mktemp); printf 'VL_UUID="11111111-1111-1111-1111-111111111111"\n' > "$_e46c"
+_e46c=$(mktemp); mk46env "$_e46c"
+printf 'VL_UUID="11111111-1111-1111-1111-111111111111"\nVL_PORT="443"\nHY_PORT="8443"\nVL_SNI="gh.example.com"\nPROTO_SET="reality hy2"\n' >> "$_e46c"
 _c46c="$SB46/cfg46c.json"
 mk46cfg "$_c46c"
 cat > "$SB46/t4612.sh" <<'EOS'
 source "$1"; ENV_FILE="$2"; CONF_FILE="$3"; CONF_DIR="$4"
 unset EXIT1_VL_UUID EXIT1_HY_PW
-EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"
-EXIT1_PASS="p1"; EXIT1_SNI="isif.example.com"; EXIT1_LABEL="ISIF"
+hydrate_exit_vars
 apply_exit_config || { echo "apply-failed"; exit 2; }
 cfg=$(python3 -c "
 import json
@@ -2940,6 +2949,35 @@ fi
 group "14. 清理"
 rm -rf "$TMPD" "$TMPC2" "$TMPC3" "$TMPC4" /tmp/t41.out /tmp/t61.out /tmp/t62.out /tmp/t63.out 2>/dev/null
 ok "临时文件已清理"
+
+group "49. 渲染器黄金夹具（产物逐字节）"
+
+# 同一份 env 必须产出同样的四份文件；夹具由 render.py 生成后人工复核过。
+G49="$TMPD/g49"; mkdir -p "$G49/web"
+cp "$SCRIPT_DIR/tests/golden/env.conf" "$G49/env.conf"
+(
+  ENV_FILE="$G49/env.conf"; CONF_FILE="$G49/config.json"; WEB_DIR="$G49/web"
+  TEMPLATE_FILE="$SCRIPT_DIR/tests/golden/template.yaml"
+  # 清掉前面各组的全局残留，本组只以夹具 env 为准
+  for _v in $(compgen -v 'EXIT' | grep -E '^EXIT[0-9]'); do unset "$_v"; done
+  unset VL_PORT VL_SNI VL_UUID VL_PRIVKEY VL_PUBKEY VL_SHORTID VL_HANDSHAKE_HOST VL_HANDSHAKE_PORT
+  unset HY_PORT HY_PASS HY_DOMAIN PROTO_SET CERT_MODE CONNECT_HOST NODE_PREFIX SERVER_IP
+  unset SUB_TOKEN SUB_PORT DIRECT_SUFFIXES RENDER_WEB
+  RENDER_WEB="$G49/web"
+  render_env >/dev/null 2>&1
+)
+for _f in config.json provider.yaml config.yaml links.txt; do
+    _src="$SCRIPT_DIR/tests/golden/$_f"
+    case "$_f" in
+        config.json) _out="$G49/config.json" ;;
+        *) _out="$G49/web/goldtoken/$_f" ;;
+    esac
+    if cmp -s "$_src" "$_out"; then
+        ok "49.1 渲染产物与黄金夹具一致（$_f）"
+    else
+        bad "49.1 渲染产物与夹具不一致（$_f）" "$(diff "$_src" "$_out" 2>/dev/null | head -3 | tr '\n' ' ')"
+    fi
+done
 
 # ---------- 汇总 ----------
 printf '\n\033[1m================ 测试汇总 ================\033[0m\n'

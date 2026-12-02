@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Simple-Box 渲染器：从 env.conf 一次产出 config.json 与三份订阅产物。
+
+env.conf 是唯一事实来源；本文件不写 env、不碰 systemd，只做「状态 → 产物」的纯派生。
+
+用法：
+  render.py --env <env.conf> --config <config.json> [--web <web 目录>] [--template <tpl>]
+            [--dry-run]
+
+--web 给了才产出 config.yaml / provider.yaml / links.txt（需要 SUB_TOKEN、WEB_DIR）。
+"""
+import argparse
+import json
+import os
+import pathlib
+import re
+import sys
+
+FIELDS = ("TYPE", "SERVER", "PORT", "PASS", "SNI", "SKIP_CERT", "LABEL", "VL_UUID", "HY_PW")
+PROTO_LABEL = {"reality": "VLESS-Reality", "hy2": "Hysteria2"}
+CERT_DIR = "/etc/sing-box/cert"
+
+
+class Env:
+    def __init__(self, path):
+        self.path = pathlib.Path(path)
+        raw = self.path.read_text()
+        self.kv = dict(re.findall(r'^([A-Z0-9_]+)="(.*)"$', raw, re.M))
+
+    def get(self, key, default=""):
+        return self.kv.get(key, default)
+
+    def slot(self, n):
+        """返回第 n 个槽的字段 dict；SERVER 为空视为未启用。"""
+        d = {f: self.get(f"EXIT{n}_{f}") for f in FIELDS}
+        return d
+
+    def active_slots(self):
+        out = []
+        for n in range(1, int(self.get("EXIT_SLOTS_MAX", "5") or 5) + 1):
+            s = self.slot(n)
+            if s["SERVER"] and s["TYPE"].lower() != "none":
+                out.append((n, s))
+        return out
+
+    def protocols(self):
+        return [p for p in (self.get("PROTO_SET") or "reality hy2").split() if p]
+
+
+def slot_tag(n, kind):
+    return f"exit-{kind}" if n == 1 else f"exit{n}-{kind}"
+
+
+def build_config(env):
+    """生成与历史实现逐字节等价的 config.json 结构。"""
+    vl_port = env.get("VL_PORT")
+    hy_port = env.get("HY_PORT")
+    handshake_host = env.get("VL_HANDSHAKE_HOST") or env.get("VL_SNI")
+    handshake_port = int(env.get("VL_HANDSHAKE_PORT") or 443)
+    provs = env.protocols()
+
+    inbounds = []
+    if "reality" in provs and vl_port:
+        users = [{"uuid": env.get("VL_UUID"), "flow": "xtls-rprx-vision"}]
+        for n, s in env.active_slots():
+            if s["VL_UUID"]:
+                users.append({"name": f"exit{n}", "uuid": s["VL_UUID"], "flow": "xtls-rprx-vision"})
+        hs = {"server": handshake_host, "server_port": handshake_port}
+        inbounds.append({
+            "type": "vless", "tag": "vless-reality-in", "listen": "0.0.0.0",
+            "listen_port": int(vl_port), "users": users,
+            "tls": {"enabled": True, "server_name": env.get("VL_SNI"),
+                    "reality": {"enabled": True, "handshake": hs,
+                                "private_key": env.get("VL_PRIVKEY"),
+                                "short_id": [env.get("VL_SHORTID")]}},
+        })
+    if "hy2" in provs and hy_port:
+        users = [{"password": env.get("HY_PASS")}]
+        for n, s in env.active_slots():
+            if s["HY_PW"]:
+                users.append({"name": f"exit{n}", "password": s["HY_PW"]})
+        inbounds.append({
+            "type": "hysteria2", "tag": "hy2-in", "listen": "0.0.0.0",
+            "listen_port": int(hy_port), "users": users,
+            "tls": {"enabled": True,
+                    "certificate_path": f"{CERT_DIR}/fullchain.cer",
+                    "key_path": f"{CERT_DIR}/private.key"},
+        })
+
+    outbounds = [{"type": "direct", "tag": "direct"}]
+    rules = []
+    for n, s in env.active_slots():
+        tag = slot_tag(n, "out")
+        outbounds.append({
+            "type": "hysteria2", "tag": tag,
+            "server": s["SERVER"], "server_port": int(s["PORT"]),
+            "password": s["PASS"],
+            "tls": {"enabled": True, "server_name": s["SNI"] or s["SERVER"],
+                    "insecure": s["SKIP_CERT"] == "true" or is_ip(s["SNI"] or s["SERVER"])},
+        })
+        rules.append({"auth_user": [f"exit{n}"], "outbound": tag})
+
+    return {"log": {"disabled": False, "level": "warn", "timestamp": True},
+            "inbounds": inbounds, "outbounds": outbounds,
+            "route": {"rules": rules, "final": "direct"}}
+
+
+def is_ip(s):
+    return bool(re.match(r"^[0-9]{1,3}(\.[0-9]{1,3}){3}$", s or ""))
+
+
+def proxy_block(env, proto, name, port, slot=None):
+    srv = env.get("CONNECT_HOST") or env.get("SERVER_IP")
+    if proto == "reality":
+        uuid = slot["VL_UUID"] if slot else env.get("VL_UUID")
+        return (f'  - name: "{name}"\n'
+                f"    type: vless\n"
+                f"    server: {srv}\n"
+                f"    port: {port}\n"
+                f"    uuid: {uuid}\n"
+                f"    network: tcp\n"
+                f"    tls: true\n"
+                f"    udp: true\n"
+                f"    flow: xtls-rprx-vision\n"
+                f"    servername: {env.get('VL_SNI')}\n"
+                f"    reality-opts:\n"
+                f"      public-key: {env.get('VL_PUBKEY')}\n"
+                f"      short-id: {env.get('VL_SHORTID')}\n"
+                f"    client-fingerprint: chrome\n")
+    pw = slot["HY_PW"] if slot else env.get("HY_PASS")
+    skip = "false" if env.get("CERT_MODE") == "domain" else "true"
+    return (f'  - name: "{name}"\n'
+            f"    type: hysteria2\n"
+            f"    server: {srv}\n"
+            f"    port: {port}\n"
+            f'    password: "{pw}"\n'
+            f"    sni: {env.get('HY_DOMAIN') or srv}\n"
+            f"    skip-cert-verify: {skip}\n")
+
+
+def link_line(env, proto, name, port, slot=None):
+    srv = env.get("CONNECT_HOST") or env.get("SERVER_IP")
+    if proto == "reality":
+        uuid = slot["VL_UUID"] if slot else env.get("VL_UUID")
+        return ("vless://%s@%s:%s?security=reality&encryption=none&pbk=%s&headerType=none&fp=chrome"
+                "&type=tcp&flow=xtls-rprx-vision&sni=%s&sid=%s#%s"
+                % (uuid, srv, port, env.get("VL_PUBKEY"), env.get("VL_SNI"), env.get("VL_SHORTID"), name))
+    pw = slot["HY_PW"] if slot else env.get("HY_PASS")
+    ins = "1" if (env.get("CERT_MODE") != "domain" or is_ip(env.get("HY_DOMAIN") or srv)) else "0"
+    return "hy2://%s@%s:%s/?sni=%s&insecure=%s#%s" % (
+        pw, srv, port, env.get("HY_DOMAIN") or srv, ins, name)
+
+
+def node_port(env, proto):
+    return env.get("VL_PORT") if proto == "reality" else env.get("HY_PORT")
+
+
+def render_subscriptions(env, web_root, template_path):
+    token = env.get("SUB_TOKEN")
+    prefix = env.get("NODE_PREFIX")
+    provs = env.protocols()
+    slots = env.active_slots()
+    outdir = pathlib.Path(web_root) / token
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    # provider.yaml
+    prov_lines = ["proxies:\n"]
+    for p in provs:
+        prov_lines.append(proxy_block(env, p, f"{prefix}-{PROTO_LABEL[p]}", node_port(env, p)))
+    for n, s in slots:
+        for p in provs:
+            prov_lines.append(proxy_block(env, p, f"{prefix}-{PROTO_LABEL[p]}-{s['LABEL']}", node_port(env, p), s))
+    provider = "".join(prov_lines)
+    _write(outdir / "provider.yaml", tidy_proxies(provider))
+
+    # links.txt
+    links = []
+    for p in provs:
+        links.append(link_line(env, p, f"{prefix}-{PROTO_LABEL[p]}", node_port(env, p)))
+    for n, s in slots:
+        for p in provs:
+            links.append(link_line(env, p, f"{prefix}-{PROTO_LABEL[p]}-{s['LABEL']}", node_port(env, p), s))
+    _write(outdir / "links.txt", "\n\n".join(links) + "\n")
+
+    # config.yaml
+    tpl = pathlib.Path(template_path).read_text() if pathlib.Path(template_path).exists() else "mixed-port: 7890\nmode: rule\nrules:\n"
+    srv = env.get("CONNECT_HOST") or env.get("SERVER_IP")
+    rule_lines = []
+    if is_ip(srv):
+        rule_lines.append(f"  - IP-CIDR,{srv}/32,DIRECT,no-resolve")
+    else:
+        rule_lines.append(f"  - DOMAIN,{srv},DIRECT")
+    for suffix in (env.get("DIRECT_SUFFIXES") or "").split():
+        rule_lines.append(f"  - DOMAIN-SUFFIX,{suffix},DIRECT")
+    body = insert_rules(tpl, rule_lines)
+    body += "\n# ==================== Simple-Box 动态生成节点 ====================\nproxies:\n"
+    for p in provs:
+        body += proxy_block(env, p, f"{prefix}-{PROTO_LABEL[p]}", node_port(env, p))
+    for n, s in slots:
+        for p in provs:
+            body += proxy_block(env, p, f"{prefix}-{PROTO_LABEL[p]}-{s['LABEL']}", node_port(env, p), s)
+    body += '\nproxy-groups:\n  - name: "📌节点选择"\n    type: select\n    proxies:\n'
+    for p in provs:
+        body += f'      - "{prefix}-{PROTO_LABEL[p]}"\n'
+        for n, s in slots:
+            body += f'      - "{prefix}-{PROTO_LABEL[p]}-{s["LABEL"]}"\n'
+    body += '      - "DIRECT"\n'
+    _write(outdir / "config.yaml", tidy_proxies(body))
+
+
+def _write(path, text):
+    path.write_text(text)
+    os.chmod(path, 0o644)
+
+
+def insert_rules(tpl, rule_lines):
+    lines = tpl.splitlines()
+    out = []
+    done = False
+    for ln in lines:
+        out.append(ln)
+        if not done and re.match(r"^rules:\s*$", ln):
+            out.extend(rule_lines)
+            done = True
+    if not done:
+        out.append("rules:")
+        out.extend(rule_lines)
+    return "\n".join(out) + "\n"
+
+
+def tidy_proxies(text):
+    """与历史实现等价：proxies 段内去空行、每个节点前补一个空行。"""
+    out, in_px, first = [], False, True
+    for line in text.splitlines():
+        if line.startswith("proxies:"):
+            in_px = True; out.append(line); continue
+        if in_px and re.match(r"^[A-Za-z_-]+:", line):
+            in_px = False
+            if out and out[-1].strip():
+                out.append("")
+        if in_px:
+            if not line.strip():
+                continue
+            if line.startswith("  - name:"):
+                if not first and out and out[-1].strip():
+                    out.append("")
+                first = False
+            out.append(line)
+        else:
+            out.append(line)
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--env", required=True)
+    ap.add_argument("--config")
+    ap.add_argument("--web")
+    ap.add_argument("--template", default="/etc/sing-box/template.yaml")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+
+    env = Env(a.env)
+    cfg = build_config(env)
+    text = json.dumps(cfg, ensure_ascii=False, indent=2)
+    if a.dry_run:
+        print(text)
+    elif a.config:
+        tmp = f"{a.config}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush(); os.fsync(fh.fileno())
+        os.chmod(tmp, os.stat(a.config).st_mode & 0o777 if os.path.exists(a.config) else 0o600)
+        os.replace(tmp, a.config)
+        print(f"config: {a.config}")
+    if a.web:
+        render_subscriptions(env, a.web, a.template)
+        print(f"subscriptions: {a.web}")
+
+
+if __name__ == "__main__":
+    main()
+

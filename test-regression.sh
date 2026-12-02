@@ -2979,6 +2979,46 @@ for _f in config.json provider.yaml config.yaml links.txt; do
     fi
 done
 
+group "50. 渲染层加固（注入 / 转义 / 空端口协议 / 模板）"
+
+# 50.1 overlay_env 对值做 _env_dq 转义：$(...) 不得原样落盘
+G50="$TMPD/g50"; mkdir -p "$G50"
+_ov50=$( ( CONF_FILE="$G50/c.json"; ENV_FILE="$G50/env.conf"; : > "$ENV_FILE"; TMP_CLEANUP=()
+  p=$(overlay_env "HY_PASS=\$(touch $G50/pwned)" "VL_PRIVKEY=a\"b") && cat "$p" ) 2>/dev/null )
+if grep -q 'HY_PASS="\\\$(touch' <<<"$_ov50" && [[ ! -f "$G50/pwned" ]]; then
+    ok "50.1 overlay_env 转义 \$( ) 注入"
+else
+    bad "50.1 overlay_env 未转义，存在 env 注入" "$(head -2 <<<"$_ov50" | tr '\n' '|')"
+fi
+
+# 50.2 overlay 文件权限 600
+_ovf=$( ( CONF_FILE="$G50/c.json"; ENV_FILE="$G50/env.conf"; TMP_CLEANUP=()
+  overlay_env "HY_PASS=x" ) 2>/dev/null )
+[[ "$(stat -c %a "$_ovf" 2>/dev/null)" == "600" ]] && ok "50.2 overlay 临时文件 0600" \
+    || bad "50.2 overlay 临时文件权限不是 600" "$(stat -c %a "$_ovf" 2>/dev/null)"
+
+# 50.3 render.py 反转义 _env_dq（\$ \" 还原成字面量）
+G50E="$G50/esc.env"; : > "$G50E"
+printf 'VL_PORT="443"\nHY_PORT="8443"\nHY_PASS="p\\$w"\nVL_UUID="u"\nVL_SNI="s"\nPROTO_SET="reality hy2"\nEXIT_SLOTS_MAX="5"\n' > "$G50E"
+_esc=$( ( CONF_FILE="$G50/c.json"; ENV_FILE="$G50E"
+  for _v in $(compgen -v 'EXIT' | grep -E '^EXIT[0-9]'); do unset "$_v"; done
+  unset HY_PASS VL_UUID VL_SNI VL_PRIVKEY VL_PUBKEY VL_SHORTID HY_DOMAIN CONNECT_HOST
+  render_env >/dev/null 2>&1
+  python3 -c "import json;print(json.load(open('$G50/c.json'))['inbounds'][1]['users'][0]['password'])" ) 2>/dev/null )
+[[ "$_esc" == 'p$w' ]] && ok "50.3 render.py 正确反转义" || bad "50.3 render.py 未反转义" "得到 $_esc"
+
+# 50.4 端口为空的协议不出现在订阅里
+grep -q 'provs = \[p for p in env.protocols() if node_port(env, p)\]' "$TARGET" \
+    && ok "50.4 订阅渲染跳过空端口协议" || bad "50.4 订阅未过滤空端口协议"
+
+# 50.5 模板缺失时 ensure_template 会补齐
+_has_tpl=$(declare -f ensure_template >/dev/null 2>&1 && echo yes || echo no)
+if [[ "$_has_tpl" == "yes" ]] && grep -q 'ensure_template || true' "$TARGET"; then
+    ok "50.5 ensure_template 存在且在订阅前调用"
+else
+    bad "50.5 模板准备逻辑缺失"
+fi
+
 # ---------- 汇总 ----------
 printf '\n\033[1m================ 测试汇总 ================\033[0m\n'
 printf '通过: \033[32m%d\033[0m   失败: \033[31m%d\033[0m   总计: %d\n' "$PASS" "$FAIL" "$((PASS+FAIL))"

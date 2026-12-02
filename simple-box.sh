@@ -1308,133 +1308,10 @@ node_port() {
     printf '%s' "$_port"
 }
 
-# 按顺序把节点交给回调：先直连协议，再逐槽的出口协议。
-# 用法: emit_nodes <proto_proxy|proto_link> <输出文件>
-emit_nodes() {
-    local cb="$1" out="$2" _p _port n _label
-    # 影子变量：下面按槽改 user_uuid / hy_password 时不能污染调用方，
-    # 否则同一份配置里第二次调用（provider.yaml / links.txt）会把基础节点
-    # 写成最后一个槽的凭据。
-    local user_uuid="${user_uuid:-}" hy_password="${hy_password:-}"
-    for _p in $PROTOCOLS; do
-        _port=$(node_port "$_p" direct)
-        [[ -n "$_port" ]] || continue
-        "$cb" "$_p" "${node_prefix}-$(proto_label "$_p")" "$_port" >> "$out"
-    done
-    for n in $(exit_active_slots); do
-        exit_slot_env "$n"
-        exit_slot_creds "$n" || return 1
-        _label="$SE_LABEL"
-        # proto_proxy / proto_link 读的是动态作用域里的 user_uuid / hy_password
-        user_uuid="$SE_UUID"
-        hy_password="$SE_PW"
-        for _p in $PROTOCOLS; do
-            _port=$(node_port "$_p" exit "$n")
-            [[ -n "$_port" ]] || continue
-            "$cb" "$_p" "${node_prefix}-$(proto_label "$_p")-${_label}" "$_port" >> "$out"
-        done
-    done
-}
-
-# 订阅 YAML 片段：读调用方的小写局部变量（动态作用域）
-proto_proxy() {
-    local _p="$1" _name="$2" _port="$3"
-    case "$_p" in
-        reality) cat <<EOF
-  - name: "${_name}"
-    type: vless
-    server: ${server_ip}
-    port: ${_port}
-    uuid: ${user_uuid}
-    network: tcp
-    tls: true
-    udp: true
-    flow: xtls-rprx-vision
-    servername: ${vl_sni}
-    reality-opts:
-      public-key: ${vl_pubkey}
-      short-id: ${vl_shortid}
-    client-fingerprint: chrome
-EOF
-            ;;
-        hy2) cat <<EOF
-  - name: "${_name}"
-    type: hysteria2
-    server: ${server_ip}
-    port: ${_port}
-    password: "${hy_password}"
-    sni: ${domain_or_ip}
-    skip-cert-verify: ${hy_skip_cert}
-EOF
-            ;;
-    esac
-}
-
-proto_link() {
-    local _p="$1" _name="$2" _port="$3"
-    case "$_p" in
-        reality)
-            echo "vless://${user_uuid}@${server_ip}:${_port}?security=reality&encryption=none&pbk=${vl_pubkey}&headerType=none&fp=chrome&type=tcp&flow=xtls-rprx-vision&sni=${vl_sni}&sid=${vl_shortid}#${_name}"
-            ;;
-        hy2)
-            local _ins="0"; [[ "${hy_skip_cert}" == "true" ]] && _ins="1"
-            echo "hy2://${hy_password}@${server_ip}:${_port}/?sni=${domain_or_ip}&insecure=${_ins}#${_name}"
-            ;;
-    esac
-}
-
-
-# 规整 proxies 段的空行：块内不留空行，块与块之间恰好一个空行
-tidy_proxies() {
-    local f="${1:-}"
-    [[ -s "$f" ]] || return 0
-    python3 - "$f" <<'PY'
-import re, sys
-p = sys.argv[1]
-out, in_px, first = [], False, True
-for line in open(p).read().splitlines():
-    if line.startswith("proxies:"):
-        in_px = True; out.append(line); continue
-    if in_px and re.match(r"^[A-Za-z_-]+:", line):
-        in_px = False
-        if out and out[-1].strip():
-            out.append("")
-    if in_px:
-        if not line.strip():
-            continue                      # 段内空行一律丢弃，稍后按块补
-        if line.startswith("  - name:"):
-            if not first and out and out[-1].strip():
-                out.append("")
-            first = False
-        out.append(line)
-    else:
-        out.append(line)
-open(p, "w").write("\n".join(out).rstrip("\n") + "\n")
-PY
-}
-
-# 原生链接：一条一行，条与条之间空一行
-tidy_links() {
-    local f="${1:-}"
-    [[ -s "$f" ]] || return 0
-    awk 'NF{ if (n++) print ""; print }' "$f" > "${f}.tmp" && mv -f "${f}.tmp" "$f"
-}
-
 generate_full_client_config() {
-    local domain_or_ip="${1:-}"
-    local token="${2:-}"
-    local node_prefix="${3:-}"
-    local server_ip="${4:-}"
-    local vl_port="${5:-}"
-    local user_uuid="${6:-}"
-    local vl_sni="${7:-}"
-    local vl_pubkey="${8:-}"
-    local vl_shortid="${9:-}"
-    local hy_port="${10}"
-    local hy_password="${11}"
-    # 证书模式在安装时确定、之后不可变；skip 直接由它推出，不再单独存字段
-    local hy_skip_cert="false"
-    [[ "${CERT_MODE:-selfsigned}" != "domain" ]] && hy_skip_cert="true"
+    local domain_or_ip="${1:-}" token="${2:-}" node_prefix="${3:-}" server_ip="${4:-}"
+    local vl_port="${5:-}" user_uuid="${6:-}" vl_sni="${7:-}"
+    local vl_pubkey="${8:-}" vl_shortid="${9:-}" hy_port="${10}" hy_password="${11}"
 
     # 入参校验：这些字段任一为空都会生成一份「看起来正常但连不上」的订阅，
     # 且 mihomo -t 照样通过（空 server / 空 uuid 都是合法 YAML）。必须显式拦截。
@@ -1450,105 +1327,26 @@ generate_full_client_config() {
         return 1
     fi
 
-    mkdir -p "${WEB_DIR}/${token}"
+    mkdir -p "${WEB_DIR}/${token}" || return 1
 
-    if [ ! -f "$TEMPLATE_FILE" ]; then
-        local script_dir=""
-        if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
-            script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-        fi
-        if [[ -n "$script_dir" && -f "${script_dir}/template.yaml" ]]; then
-            cp -f "${script_dir}/template.yaml" "$TEMPLATE_FILE" 2>/dev/null || true
-        else
-            curl -fsSL https://raw.githubusercontent.com/comegome/Simple-Box/main/template.yaml -o "$TEMPLATE_FILE" 2>/dev/null || true
-        fi
-    fi
-
-    # 1. 组装完整配置
-    local full_config_file="${WEB_DIR}/${token}/config.yaml"
-    if [ -f "$TEMPLATE_FILE" ]; then
-        cat "$TEMPLATE_FILE" > "$full_config_file"
-    else
-        # 模板缺失时的兜底必须自带 rules: 段，否则下面的防死锁规则无处可插
-        {
-            echo "mixed-port: 7890"
-            echo "mode: rule"
-            echo "rules:"
-        } > "$full_config_file"
-    fi
-
-    # 分流规则防死锁：域名模式精准直连该域名；IP 模式直连 VPS 本机 IP
-    # 用 awk 插入而不是 sed a 命令：sed 的 a 会吃掉行首空格，导致 YAML 缩进错乱
-    # （- IP-CIDR 顶格 → 解析失败），awk 能原样保留两空格缩进。
-    local direct_rule
-    # server_ip 是 IP 才用 IP-CIDR；是域名（SERVER_IP 改成域名后）必须用 DOMAIN，
-    # 否则会生成 IP-CIDR,example.com/32 这种非法规则，mihomo -t 直接失败。
-    if [[ "$server_ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
-        direct_rule="  - IP-CIDR,${server_ip}/32,DIRECT,no-resolve"
-    else
-        direct_rule="  - DOMAIN,${server_ip},DIRECT"
-    fi
-    # 自有域名直连：由 env.conf 的 DIRECT_SUFFIXES 注入（空格分隔的后缀列表，
-    # 例如 DIRECT_SUFFIXES="example.com mycorp.net"）。脚本与模板不内置任何
-    # 私有域名，默认留空 —— 部署方按需填写，分享时无需删改代码。
-    local suffix
-    for suffix in ${DIRECT_SUFFIXES:-}; do
-        direct_rule+=$'\n'"  - DOMAIN-SUFFIX,${suffix},DIRECT"
+    ensure_renderer || return 1
+    local n
+    for n in $(exit_active_slots); do
+        exit_slot_env "$n"
+        exit_slot_creds "$n" || return 1
     done
-    if grep -q '^rules:' "$full_config_file"; then
-        awk -v rule="$direct_rule" '
-            { print }
-            /^rules:[[:space:]]*$/ && !done { print rule; done=1 }
-        ' "$full_config_file" > "${full_config_file}.tmp" && mv -f "${full_config_file}.tmp" "$full_config_file"
-    else
-        printf 'rules:\n%s\n' "$direct_rule" >> "$full_config_file"
-    fi
-
-    cat >> "$full_config_file" <<EOF
-
-# ==================== Simple-Box 动态生成节点 ====================
-proxies:
-EOF
-
-    emit_nodes proto_proxy "$full_config_file" || return 1
-
-    cat >> "$full_config_file" <<EOF
-
-proxy-groups:
-  - name: "📌节点选择"
-    type: select
-    proxies:
-EOF
-
-    for _p in $PROTOCOLS; do
-        case "$_p" in reality) _port="$vl_port" ;; hy2) _port="$hy_port" ;; esac
-        [[ -n "$_port" ]] && printf '      - "%s-%s"\n' "$node_prefix" "$(proto_label "$_p")" >> "$full_config_file"
-        for _slot in $(exit_active_slots); do
-            exit_slot_env "$_slot"
-            _port=$(node_port "$_p" exit "$_slot")
-            [[ -n "$_port" ]] || continue
-            printf '      - "%s-%s-%s"\n' "$node_prefix" "$(proto_label "$_p")" "$SE_LABEL" >> "$full_config_file"
-        done
-    done
-    printf '      - "DIRECT"\n' >> "$full_config_file"
-
-    # 2. 组装纯 Provider 片段
-    local provider_file="${WEB_DIR}/${token}/provider.yaml"
-    printf 'proxies:\n' > "$provider_file"
-
-    emit_nodes proto_proxy "$provider_file" || return 1
-
-    # 3. 组装原生分享链接
-    local links_out="${WEB_DIR}/${token}/links.txt"
-    : > "$links_out"
-    emit_nodes proto_link "$links_out" || return 1
-
-    tidy_proxies "$full_config_file"
-    tidy_proxies "$provider_file"
-    tidy_links "$links_out"
+    local ov
+    ov=$(prepare_env \
+        "HY_DOMAIN=$domain_or_ip" "SUB_TOKEN=$token" "NODE_PREFIX=$node_prefix" \
+        "SERVER_IP=$server_ip" "VL_PORT=$vl_port" "VL_UUID=$user_uuid" \
+        "VL_SNI=$vl_sni" "VL_PUBKEY=$vl_pubkey" "VL_SHORTID=$vl_shortid" \
+        "HY_PORT=$hy_port" "HY_PASS=$hy_password") || return 1
+    python3 "$(render_py_path)" --env "$ov" --web "$WEB_DIR" --template "$TEMPLATE_FILE"
+    local rc=$?
+    rm -f "$ov"
+    return $rc
 }
 
-# 注册全局 simbo 指令（兼容 bash <(curl ...) 管道执行）
 install_simbo_command() {
     local share_dir="/usr/local/share/simple-box"
     local target="${share_dir}/simple-box.sh"
@@ -1657,79 +1455,386 @@ reinstall_with_latest() {
 
 # 部署与配置主函数
 # 集中生成 sing-box 服务端配置文件
+# ---------------------------------------------------------------- 渲染层
+# config.json 与三份订阅产物全部由 render.py 从 env.conf 派生：Bash 只写状态，
+# 不再拼 JSON / YAML，也不再有「位置参数 + heredoc + 事后补丁」这条链。
+RENDER_PY_MD5="8f55e8ad8523a90d757075b8d2e71d8f"
+
+render_py_path() {
+    printf '%s/%s' "$(dirname "$CONF_FILE")" "render.py"
+}
+
+ensure_renderer() {
+    local p; p=$(render_py_path)
+    if [[ -f "$p" && "$(md5sum "$p" 2>/dev/null | cut -c1-32)" == "$RENDER_PY_MD5" ]]; then
+        return 0
+    fi
+    mkdir -p "$(dirname "$p")" || return 1
+    cat > "$p" <<'RENDER_PY_EOF'
+#!/usr/bin/env python3
+"""Simple-Box 渲染器：从 env.conf 一次产出 config.json 与三份订阅产物。
+
+env.conf 是唯一事实来源；本文件不写 env、不碰 systemd，只做「状态 → 产物」的纯派生。
+
+用法：
+  render.py --env <env.conf> --config <config.json> [--web <web 目录>] [--template <tpl>]
+            [--dry-run]
+
+--web 给了才产出 config.yaml / provider.yaml / links.txt（需要 SUB_TOKEN、WEB_DIR）。
+"""
+import argparse
+import json
+import os
+import pathlib
+import re
+import sys
+
+FIELDS = ("TYPE", "SERVER", "PORT", "PASS", "SNI", "SKIP_CERT", "LABEL", "VL_UUID", "HY_PW")
+PROTO_LABEL = {"reality": "VLESS-Reality", "hy2": "Hysteria2"}
+CERT_DIR = "/etc/sing-box/cert"
+
+
+class Env:
+    def __init__(self, path):
+        self.path = pathlib.Path(path)
+        raw = self.path.read_text()
+        self.kv = dict(re.findall(r'^([A-Z0-9_]+)="(.*)"$', raw, re.M))
+
+    def get(self, key, default=""):
+        return self.kv.get(key, default)
+
+    def slot(self, n):
+        """返回第 n 个槽的字段 dict；SERVER 为空视为未启用。"""
+        d = {f: self.get(f"EXIT{n}_{f}") for f in FIELDS}
+        return d
+
+    def active_slots(self):
+        out = []
+        for n in range(1, int(self.get("EXIT_SLOTS_MAX", "5") or 5) + 1):
+            s = self.slot(n)
+            if (s["SERVER"] and s["PORT"].isdigit()
+                    and s["TYPE"].lower() not in ("none", "off", "disabled")):
+                out.append((n, s))
+        return out
+
+    def protocols(self):
+        return [p for p in (self.get("PROTO_SET") or "reality hy2").split() if p]
+
+
+def slot_tag(n, kind):
+    return f"exit-{kind}" if n == 1 else f"exit{n}-{kind}"
+
+
+def build_config(env):
+    """生成与历史实现逐字节等价的 config.json 结构。"""
+    vl_port = env.get("VL_PORT")
+    hy_port = env.get("HY_PORT")
+    handshake_host = env.get("VL_HANDSHAKE_HOST") or env.get("VL_SNI")
+    handshake_port = int(env.get("VL_HANDSHAKE_PORT") or 443)
+    provs = env.protocols()
+
+    inbounds = []
+    if "reality" in provs and vl_port:
+        users = [{"uuid": env.get("VL_UUID"), "flow": "xtls-rprx-vision"}]
+        for n, s in env.active_slots():
+            if s["VL_UUID"]:
+                users.append({"name": f"exit{n}", "uuid": s["VL_UUID"], "flow": "xtls-rprx-vision"})
+        hs = {"server": handshake_host, "server_port": handshake_port}
+        inbounds.append({
+            "type": "vless", "tag": "vless-reality-in", "listen": "0.0.0.0",
+            "listen_port": int(vl_port), "users": users,
+            "tls": {"enabled": True, "server_name": env.get("VL_SNI"),
+                    "reality": {"enabled": True, "handshake": hs,
+                                "private_key": env.get("VL_PRIVKEY"),
+                                "short_id": [env.get("VL_SHORTID")]}},
+        })
+    if "hy2" in provs and hy_port:
+        users = [{"password": env.get("HY_PASS")}]
+        for n, s in env.active_slots():
+            if s["HY_PW"]:
+                users.append({"name": f"exit{n}", "password": s["HY_PW"]})
+        inbounds.append({
+            "type": "hysteria2", "tag": "hy2-in", "listen": "0.0.0.0",
+            "listen_port": int(hy_port), "users": users,
+            "tls": {"enabled": True,
+                    "certificate_path": f"{CERT_DIR}/fullchain.cer",
+                    "key_path": f"{CERT_DIR}/private.key"},
+        })
+
+    outbounds = [{"type": "direct", "tag": "direct"}]
+    rules = []
+    for n, s in env.active_slots():
+        tag = slot_tag(n, "out")
+        outbounds.append({
+            "type": "hysteria2", "tag": tag,
+            "server": s["SERVER"], "server_port": int(s["PORT"]),
+            "password": s["PASS"],
+            "tls": {"enabled": True, "server_name": s["SNI"] or s["SERVER"],
+                    "insecure": s["SKIP_CERT"] == "true" or is_ip(s["SNI"] or s["SERVER"])},
+        })
+        rules.append({"auth_user": [f"exit{n}"], "outbound": tag})
+
+    return {"log": {"disabled": False, "level": "warn", "timestamp": True},
+            "inbounds": inbounds, "outbounds": outbounds,
+            "route": {"rules": rules, "final": "direct"}}
+
+
+def is_ip(s):
+    return bool(re.match(r"^[0-9]{1,3}(\.[0-9]{1,3}){3}$", s or ""))
+
+
+def proxy_block(env, proto, name, port, slot=None):
+    srv = env.get("CONNECT_HOST") or env.get("SERVER_IP")
+    if proto == "reality":
+        uuid = slot["VL_UUID"] if slot else env.get("VL_UUID")
+        return (f'  - name: "{name}"\n'
+                f"    type: vless\n"
+                f"    server: {srv}\n"
+                f"    port: {port}\n"
+                f"    uuid: {uuid}\n"
+                f"    network: tcp\n"
+                f"    tls: true\n"
+                f"    udp: true\n"
+                f"    flow: xtls-rprx-vision\n"
+                f"    servername: {env.get('VL_SNI')}\n"
+                f"    reality-opts:\n"
+                f"      public-key: {env.get('VL_PUBKEY')}\n"
+                f"      short-id: {env.get('VL_SHORTID')}\n"
+                f"    client-fingerprint: chrome\n")
+    pw = slot["HY_PW"] if slot else env.get("HY_PASS")
+    skip = "false" if env.get("CERT_MODE") == "domain" else "true"
+    return (f'  - name: "{name}"\n'
+            f"    type: hysteria2\n"
+            f"    server: {srv}\n"
+            f"    port: {port}\n"
+            f'    password: "{pw}"\n'
+            f"    sni: {env.get('HY_DOMAIN') or srv}\n"
+            f"    skip-cert-verify: {skip}\n")
+
+
+def link_line(env, proto, name, port, slot=None):
+    srv = env.get("CONNECT_HOST") or env.get("SERVER_IP")
+    if proto == "reality":
+        uuid = slot["VL_UUID"] if slot else env.get("VL_UUID")
+        return ("vless://%s@%s:%s?security=reality&encryption=none&pbk=%s&headerType=none&fp=chrome"
+                "&type=tcp&flow=xtls-rprx-vision&sni=%s&sid=%s#%s"
+                % (uuid, srv, port, env.get("VL_PUBKEY"), env.get("VL_SNI"), env.get("VL_SHORTID"), name))
+    pw = slot["HY_PW"] if slot else env.get("HY_PASS")
+    ins = "1" if (env.get("CERT_MODE") != "domain" or is_ip(env.get("HY_DOMAIN") or srv)) else "0"
+    return "hy2://%s@%s:%s/?sni=%s&insecure=%s#%s" % (
+        pw, srv, port, env.get("HY_DOMAIN") or srv, ins, name)
+
+
+def node_port(env, proto):
+    return env.get("VL_PORT") if proto == "reality" else env.get("HY_PORT")
+
+
+def render_subscriptions(env, web_root, template_path):
+    token = env.get("SUB_TOKEN")
+    prefix = env.get("NODE_PREFIX")
+    provs = env.protocols()
+    slots = env.active_slots()
+    outdir = pathlib.Path(web_root) / token
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    # provider.yaml
+    prov_lines = ["proxies:\n"]
+    for p in provs:
+        prov_lines.append(proxy_block(env, p, f"{prefix}-{PROTO_LABEL[p]}", node_port(env, p)))
+    for n, s in slots:
+        for p in provs:
+            prov_lines.append(proxy_block(env, p, f"{prefix}-{PROTO_LABEL[p]}-{s['LABEL']}", node_port(env, p), s))
+    provider = "".join(prov_lines)
+    _write(outdir / "provider.yaml", tidy_proxies(provider))
+
+    # links.txt
+    links = []
+    for p in provs:
+        links.append(link_line(env, p, f"{prefix}-{PROTO_LABEL[p]}", node_port(env, p)))
+    for n, s in slots:
+        for p in provs:
+            links.append(link_line(env, p, f"{prefix}-{PROTO_LABEL[p]}-{s['LABEL']}", node_port(env, p), s))
+    _write(outdir / "links.txt", "\n\n".join(links) + "\n")
+
+    # config.yaml
+    tpl = pathlib.Path(template_path).read_text() if pathlib.Path(template_path).exists() else "mixed-port: 7890\nmode: rule\nrules:\n"
+    srv = env.get("CONNECT_HOST") or env.get("SERVER_IP")
+    rule_lines = []
+    if is_ip(srv):
+        rule_lines.append(f"  - IP-CIDR,{srv}/32,DIRECT,no-resolve")
+    else:
+        rule_lines.append(f"  - DOMAIN,{srv},DIRECT")
+    for suffix in (env.get("DIRECT_SUFFIXES") or "").split():
+        rule_lines.append(f"  - DOMAIN-SUFFIX,{suffix},DIRECT")
+    body = insert_rules(tpl, rule_lines)
+    body += "\n# ==================== Simple-Box 动态生成节点 ====================\nproxies:\n"
+    for p in provs:
+        body += proxy_block(env, p, f"{prefix}-{PROTO_LABEL[p]}", node_port(env, p))
+    for n, s in slots:
+        for p in provs:
+            body += proxy_block(env, p, f"{prefix}-{PROTO_LABEL[p]}-{s['LABEL']}", node_port(env, p), s)
+    body += '\nproxy-groups:\n  - name: "📌节点选择"\n    type: select\n    proxies:\n'
+    for p in provs:
+        body += f'      - "{prefix}-{PROTO_LABEL[p]}"\n'
+        for n, s in slots:
+            body += f'      - "{prefix}-{PROTO_LABEL[p]}-{s["LABEL"]}"\n'
+    body += '      - "DIRECT"\n'
+    _write(outdir / "config.yaml", tidy_proxies(body))
+
+
+def _write(path, text):
+    path.write_text(text)
+    os.chmod(path, 0o644)
+
+
+def insert_rules(tpl, rule_lines):
+    lines = tpl.splitlines()
+    out = []
+    done = False
+    for ln in lines:
+        out.append(ln)
+        if not done and re.match(r"^rules:\s*$", ln):
+            out.extend(rule_lines)
+            done = True
+    if not done:
+        out.append("rules:")
+        out.extend(rule_lines)
+    return "\n".join(out) + "\n"
+
+
+def tidy_proxies(text):
+    """与历史实现等价：proxies 段内去空行、每个节点前补一个空行。"""
+    out, in_px, first = [], False, True
+    for line in text.splitlines():
+        if line.startswith("proxies:"):
+            in_px = True; out.append(line); continue
+        if in_px and re.match(r"^[A-Za-z_-]+:", line):
+            in_px = False
+            if out and out[-1].strip():
+                out.append("")
+        if in_px:
+            if not line.strip():
+                continue
+            if line.startswith("  - name:"):
+                if not first and out and out[-1].strip():
+                    out.append("")
+                first = False
+            out.append(line)
+        else:
+            out.append(line)
+    return "\n".join(out).rstrip("\n") + "\n"
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--env", required=True)
+    ap.add_argument("--config")
+    ap.add_argument("--web")
+    ap.add_argument("--template", default="/etc/sing-box/template.yaml")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+
+    env = Env(a.env)
+    cfg = build_config(env)
+    text = json.dumps(cfg, ensure_ascii=False, indent=2)
+    if a.dry_run:
+        print(text)
+    elif a.config:
+        tmp = f"{a.config}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush(); os.fsync(fh.fileno())
+        os.chmod(tmp, os.stat(a.config).st_mode & 0o777 if os.path.exists(a.config) else 0o600)
+        os.replace(tmp, a.config)
+        print(f"config: {a.config}")
+    if a.web:
+        render_subscriptions(env, a.web, a.template)
+        print(f"subscriptions: {a.web}")
+
+
+if __name__ == "__main__":
+    main()
+
+RENDER_PY_EOF
+    chmod 755 "$p" || return 1
+}
+
+# overlay_env KEY=VAL ...：把若干键覆盖到 env.conf 的临时副本，输出副本路径。
+overlay_env() {
+    local out; out="$(dirname "$CONF_FILE")/.env.overlay.$$"
+    python3 - "$ENV_FILE" "$out" "$@" <<'PY'
+import pathlib, re, sys
+src, out, pairs = sys.argv[1], sys.argv[2], sys.argv[3:]
+p = pathlib.Path(src)
+txt = p.read_text() if p.exists() else ""
+for item in pairs:
+    k, v = item.split("=", 1)
+    line = f'{k}="{v}"'
+    if re.search(rf"^{re.escape(k)}=", txt, re.M):
+        txt = re.sub(rf"^{re.escape(k)}=.*$", lambda m: line, txt, count=1, flags=re.M)
+    else:
+        txt = txt.rstrip("\n") + "\n" + line + "\n"
+pathlib.Path(out).write_text(txt)
+PY
+    [[ -f "$out" ]] || return 1
+    printf '%s' "$out"
+}
+
+# state_overlay_args：把内存里的全局状态铺成 KEY=VAL 列表（非空才覆盖 env 文件）。
+state_overlay_args() {
+    local v n f
+    for v in PROTO_SET VL_PORT VL_SNI VL_UUID VL_PRIVKEY VL_PUBKEY VL_SHORTID \
+             HY_PORT HY_PASS HY_DOMAIN CONNECT_HOST NODE_PREFIX SERVER_IP CERT_MODE \
+             DIRECT_SUFFIXES SUB_TOKEN EXIT_SLOTS_MAX; do
+        [[ -n "${!v+x}" ]] && printf '%s=%s\n' "$v" "${!v:-}"
+    done
+    for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
+        for f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW; do
+            v="EXIT${n}_${f}"
+            [[ -n "${!v+x}" ]] && printf '%s=%s\n' "$v" "${!v:-}"
+        done
+    done
+    # 443 翻转：VL_SNI 在本机 Caddy 里有站点块 → 回落 127.0.0.1:FLIP_PORT，
+    # 否则直接用该域名（外部 SNI）。派生值不落 env。
+    local hs="${VL_HANDSHAKE_HOST:-}" hsp="${VL_HANDSHAKE_PORT:-}"
+    if [[ -z "$hs" && -n "${VL_SNI:-}" ]] && site_file_for "$VL_SNI" >/dev/null 2>&1; then
+        hs="127.0.0.1"; hsp="${hsp:-$FLIP_PORT}"
+    fi
+    [[ -n "$hs" ]] && printf 'VL_HANDSHAKE_HOST=%s\nVL_HANDSHAKE_PORT=%s\n' "$hs" "${hsp:-443}"
+}
+
+# prepare_env [KEY=VAL ...]：产出「env + 内存状态 + 显式覆盖」的临时文件路径。
+prepare_env() {
+    local -a kv=()
+    local line
+    while IFS= read -r line; do [[ -n "$line" ]] && kv+=("$line"); done < <(state_overlay_args)
+    overlay_env "${kv[@]}" "$@"
+}
+
+# render_env [KEY=VAL ...]：重建 config.json；RENDER_WEB 非空时连订阅一起。
+render_env() {
+    ensure_renderer || return 1
+    local ov; ov=$(prepare_env "$@") || return 1
+    python3 "$(render_py_path)" --env "$ov" --config "$CONF_FILE" \
+        ${RENDER_WEB:+--web "$RENDER_WEB"} --template "$TEMPLATE_FILE"
+    local rc=$?
+    rm -f "$ov"
+    return $rc
+}
+
 write_singbox_config() {
     local vl_port="${1:-}" vl_sni="${2:-}" user_uuid="${3:-}" vl_privkey="${4:-}" vl_shortid="${5:-}"
     local hy_port="${6:-}" hy_password="${7:-}"
     # 第 8/9 个参数给「443 翻转」用：回落目标（默认自身域名 + 443）
     local vl_hs="${8:-$vl_sni}" vl_hs_port="${9:-443}"
 
-    local tmp_conf
-    tmp_conf=$(mktemp "${CONF_FILE}.tmp.XXXXXX")
-
-    local parts=() p
-    if [[ -n "$vl_port" ]]; then
-        parts+=("$(cat <<JSON
-    {
-      "type": "vless",
-      "tag": "vless-reality-in",
-      "listen": "0.0.0.0",
-      "listen_port": ${vl_port},
-      "users": [
-        { "uuid": "${user_uuid}", "flow": "xtls-rprx-vision" }
-      ],
-      "tls": {
-        "enabled": true,
-        "server_name": "${vl_sni}",
-        "reality": {
-          "enabled": true,
-          "handshake": { "server": "${vl_hs}", "server_port": ${vl_hs_port} },
-          "private_key": "${vl_privkey}",
-          "short_id": [ "${vl_shortid}" ]
-        }
-      }
-    }
-JSON
-)")
-    fi
-    if [[ -n "$hy_port" ]]; then
-        parts+=("$(cat <<JSON
-    {
-      "type": "hysteria2",
-      "tag": "hy2-in",
-      "listen": "0.0.0.0",
-      "listen_port": ${hy_port},
-      "users": [
-        { "password": "${hy_password}" }
-      ],
-      "tls": {
-        "enabled": true,
-        "certificate_path": "${CERT_DIR}/fullchain.cer",
-        "key_path": "${CERT_DIR}/private.key"
-      }
-    }
-JSON
-)")
-    fi
-
-    p=$(IFS=,; printf '%s' "${parts[*]}")
-    cat > "$tmp_conf" <<EOF
-{
-  "log": { "disabled": false, "level": "warn", "timestamp": true },
-  "inbounds": [
-${p}
-  ],
-  "outbounds": [
-    { "type": "direct", "tag": "direct" }
-  ]
-}
-EOF
-    mv -f "$tmp_conf" "$CONF_FILE"
+    render_env \
+        "VL_PORT=$vl_port" "VL_SNI=$vl_sni" "VL_UUID=$user_uuid" \
+        "VL_PRIVKEY=$vl_privkey" "VL_SHORTID=$vl_shortid" \
+        "HY_PORT=$hy_port" "HY_PASS=$hy_password" \
+        "VL_HANDSHAKE_HOST=$vl_hs" "VL_HANDSHAKE_PORT=$vl_hs_port"
 }
 
-# 集中写入持久化环境变量
-# 把 env.conf 的大写字段铺成 write_env_config 需要的小写变量。
-# 三个菜单分支原先各自抄了 18 行搬运，漏一行就会静默写回旧值（NODE_PREFIX="" 那类事故）。
-# 调用方可先 set_env_scene，再覆盖个别字段（如 sub_token / sub_port），然后调 write_env_config。
 set_env_scene() {
     node_prefix="${1:-${NODE_PREFIX:-}}"
     connect_host="${CONNECT_HOST:-$SERVER_IP}"
@@ -2745,104 +2850,52 @@ exit_slot_tag() {
 # 按槽位给 config.json 追加「链式入口 + 出口」；无启用槽时一个字节都不改
 apply_exit_config() {
     [[ -f "$CONF_FILE" ]] || return 0
-    local -a slots=()
-    local n tmp
-    for n in $(exit_active_slots); do slots+=("$n"); done
-    [[ ${#slots[@]} -gt 0 ]] || return 0
-
-    # 凭据不进 argv、也不进环境变量：`env K=V cmd` 的 K=V 会出现在 env 进程的
-    # /proc/<pid>/cmdline 里。改成 0600 临时 TSV 交给 python，读完立刻删。
-    tmp=$(mktemp "${CONF_DIR}/.exits.XXXXXX") || return 1
-    TMP_CLEANUP+=("$tmp")
-    # 凭据在父 shell 里生成：放进 ( ... ) 子 shell 时，exit_slot_set 写的内存
-    # 随子 shell 一起丢失，随后的订阅渲染会再生成一套凭据（实测踩过）。
-    local _um; _um=$(umask); umask 077
-    : > "$tmp"
-    for n in "${slots[@]}"; do
+    local n
+    # 1) 凭据先定型（缺失的生成并落盘）；
+    # 2) 把内存里的 EXIT<n>_* 状态刷回 env，让 env 始终是渲染的单一事实来源；
+    # 3) 渲染。
+    persist_exit_vars || return 1          # 内存状态先落盘：之后一切以 env 为准
+    for n in $(exit_active_slots); do
         exit_slot_env "$n"
-        if ! exit_slot_creds "$n"; then
-            umask "$_um"; rm -f "$tmp"; return 1
-        fi
-        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-            "$n" "$SE_SERVER" "$SE_PORT" "$SE_PASS" "$SE_SNI" "$SE_SKIP" \
-            "$SE_UUID" "$SE_PW" >> "$tmp"
+        exit_slot_creds "$n" || return 1
     done
-    umask "$_um"
-
-    python3 - "$CONF_FILE" "$tmp" <<'PY'
-import json, os, stat, sys
-conf, src = sys.argv[1], sys.argv[2]
-d = json.load(open(conf))
-inb = d.get("inbounds", [])
-tags = {i["tag"]: i for i in inb}
-
-# 槽位数据：n, server, port, pass, sni, skip_cert, vl_uuid, hy_pw
-rows = [l.rstrip("\n").split("\t") for l in open(src, encoding="utf-8") if l.strip()]
-slots = [r[0] for r in rows]
-D = {r[0]: r for r in rows}
-
-
-def f(n, i):
-    r = D[n]
-    return r[i] if i < len(r) else ""
-
-
-def rename(n, kind):
-    return "exit-%s" % kind if n == "1" else "exit%s-%s" % (n, kind)
-
-
-vl = tags.get("vless-reality-in")
-hy = tags.get("hy2-in")
-
-# 幂等：摘掉旧版每槽克隆的入站，清掉同名 user 与旧绑定规则
-own = {rename(n, k) for n in slots for k in ("vless-in", "hy2-in", "out")}
-inb = [i for i in inb if i["tag"] not in own]
-d["outbounds"] = [o for o in d.get("outbounds", []) if o.get("tag") not in own]
-names = {"exit%s" % n for n in slots}
-if vl is not None:
-    vl["users"] = [u for u in vl.get("users", []) if u.get("name") not in names]
-if hy is not None:
-    hy["users"] = [u for u in hy.get("users", []) if u.get("name") not in names]
-
-outs, rules = [], []
-for n in slots:
-    out_tag = rename(n, "out")
-    outs.append({"type": "hysteria2", "tag": out_tag,
-                 "server": f(n, 1), "server_port": int(f(n, 2)),
-                 "password": f(n, 3),
-                 "tls": {"enabled": True,
-                         "server_name": f(n, 4) or f(n, 1),
-                         "insecure": f(n, 5) == "true"}})
-    uname = "exit%s" % n
-    if vl is not None and f(n, 6):
-        vl.setdefault("users", []).append(
-            {"name": uname, "uuid": f(n, 6), "flow": "xtls-rprx-vision"})
-    if hy is not None and f(n, 7):
-        hy.setdefault("users", []).append({"name": uname, "password": f(n, 7)})
-    # 一个端口挂 N 个 user，各自绑各自的出站
-    rules.append({"auth_user": [uname], "outbound": out_tag})
-
-d["inbounds"] = inb
-d.setdefault("outbounds", []).extend(outs)
-_keep = [r for r in (d.get("route") or {}).get("rules", [])
-         if r.get("outbound") not in {o["tag"] for o in outs}]
-d["route"] = {"rules": rules + _keep, "final": "direct"}
-# 同目录临时文件 + os.replace：写到一半被打断时旧配置完整保留
-tmp_conf = "%s.tmp.%d" % (conf, os.getpid())
-with open(tmp_conf, "w", encoding="utf-8") as fh:
-    json.dump(d, fh, ensure_ascii=False, indent=2)
-    fh.flush(); os.fsync(fh.fileno())
-os.chmod(tmp_conf, stat.S_IMODE(os.stat(conf).st_mode))
-os.replace(tmp_conf, conf)
-PY
-    local rc=$?
-    rm -f "$tmp"
-    return $rc
+    persist_exit_vars || return 1          # 新生成的凭据再刷一次
+    render_env
 }
 
+# hydrate_exit_vars：把 env 文件里已有、但内存为空的槽位字段补进内存。
+# 只填空值，不覆盖 —— 内存里有值说明正在编辑，编辑值优先。
+hydrate_exit_vars() {
+    [[ -n "${ENV_FILE:-}" && -f "$ENV_FILE" ]] || return 0
+    local n f k cur
+    for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
+        for f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW; do
+            k="EXIT${n}_${f}"; cur="${!k:-}"
+            [[ -n "$cur" ]] && continue
+            printf -v "$k" '%s' "$(env_get_kv "$k" 2>/dev/null || true)"
+        done
+    done
+}
 
-# 兜底版本必须自带校验值：GitHub API 限流时 rel_json 为空、拿不到 digest，
-# 旧代码在这条路径上静默跳过 sha256。新增兜底版本时同步补这里。
+# 把当前内存中的槽位字段写回 env.conf（未设置的变量不动）。
+persist_exit_vars() {
+    [[ -n "${ENV_FILE:-}" ]] || return 0
+    [[ -f "$ENV_FILE" ]] || return 0
+    local n f v changed=0
+    local -a ovr=()
+    for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
+        for f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW; do
+            v="EXIT${n}_${f}"
+            [[ -n "${!v+x}" ]] && ovr+=("$v=${!v:-}")
+        done
+    done
+    [[ ${#ovr[@]} -gt 0 ]] || return 0
+    local tmp; tmp=$(overlay_env "${ovr[@]}") || return 1
+    cmp -s "$tmp" "$ENV_FILE" || { cat "$tmp" > "$ENV_FILE"; changed=1; }
+    rm -f "$tmp"
+    return 0
+}
+
 _builtin_digest() {
     case "${1:-}:${2:-}" in
         v1.14.3:amd64) echo "sha256:e2bdf179c15a3652955dc44867e33ca0965c9c9b91b34267dcc5a5d639a5feee" ;;

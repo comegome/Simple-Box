@@ -1,0 +1,117 @@
+{
+  "log": {
+    "disabled": false,
+    "level": "warn",
+    "timestamp": true
+  },
+  "inbounds": [
+    {
+      "type": "vless",
+      "tag": "vless-reality-in",
+      "listen": "0.0.0.0",
+      "listen_port": 443,
+      "users": [
+        {
+          "uuid": "11111111-1111-1111-1111-111111111111",
+          "flow": "xtls-rprx-vision"
+        },
+        {
+          "name": "exit1",
+          "uuid": "22222222-2222-2222-2222-222222222222",
+          "flow": "xtls-rprx-vision"
+        },
+        {
+          "name": "exit2",
+          "uuid": "33333333-3333-3333-3333-333333333333",
+          "flow": "xtls-rprx-vision"
+        }
+      ],
+      "tls": {
+        "enabled": true,
+        "server_name": "gh.example.com",
+        "reality": {
+          "enabled": true,
+          "handshake": {
+            "server": "gh.example.com",
+            "server_port": 443
+          },
+          "private_key": "PRIVKEY_GOLD",
+          "short_id": [
+            "ab12cd34"
+          ]
+        }
+      }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "hy2-in",
+      "listen": "0.0.0.0",
+      "listen_port": 8443,
+      "users": [
+        {
+          "password": "hy2pass"
+        },
+        {
+          "name": "exit1",
+          "password": "hy1pw"
+        },
+        {
+          "name": "exit2",
+          "password": "hy2pw"
+        }
+      ],
+      "tls": {
+        "enabled": true,
+        "certificate_path": "/etc/sing-box/cert/fullchain.cer",
+        "key_path": "/etc/sing-box/cert/private.key"
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "type": "direct",
+      "tag": "direct"
+    },
+    {
+      "type": "hysteria2",
+      "tag": "exit-out",
+      "server": "isif.example.com",
+      "server_port": 8443,
+      "password": "p1",
+      "tls": {
+        "enabled": true,
+        "server_name": "isif.example.com",
+        "insecure": true
+      }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "exit2-out",
+      "server": "sl.example.com",
+      "server_port": 8443,
+      "password": "p2",
+      "tls": {
+        "enabled": true,
+        "server_name": "sl.example.com",
+        "insecure": true
+      }
+    }
+  ],
+  "route": {
+    "rules": [
+      {
+        "auth_user": [
+          "exit1"
+        ],
+        "outbound": "exit-out"
+      },
+      {
+        "auth_user": [
+          "exit2"
+        ],
+        "outbound": "exit2-out"
+      }
+    ],
+    "final": "direct"
+  }
+}

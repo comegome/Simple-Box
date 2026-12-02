@@ -1330,7 +1330,6 @@ generate_full_client_config() {
     mkdir -p "${WEB_DIR}/${token}" || return 1
     ensure_template || true
 
-    ensure_renderer || return 1
     local n
     for n in $(exit_active_slots); do
         exit_slot_env "$n"
@@ -1342,7 +1341,7 @@ generate_full_client_config() {
         "SERVER_IP=$server_ip" "VL_PORT=$vl_port" "VL_UUID=$user_uuid" \
         "VL_SNI=$vl_sni" "VL_PUBKEY=$vl_pubkey" "VL_SHORTID=$vl_shortid" \
         "HY_PORT=$hy_port" "HY_PASS=$hy_password") || return 1
-    python3 "$(render_py_path)" --env "$ov" --web "$WEB_DIR" --template "$TEMPLATE_FILE"
+    render_py --env "$ov" --web "$WEB_DIR" --template "$TEMPLATE_FILE" --cert-dir "${CERT_DIR:-/etc/sing-box/cert}"
     local rc=$?
     rm -f "$ov"
     return $rc
@@ -1457,21 +1456,10 @@ reinstall_with_latest() {
 # 部署与配置主函数
 # 集中生成 sing-box 服务端配置文件
 # ---------------------------------------------------------------- 渲染层
-# config.json 与三份订阅产物全部由 render.py 从 env.conf 派生：Bash 只写状态，
-# 不再拼 JSON / YAML，也不再有「位置参数 + heredoc + 事后补丁」这条链。
-RENDER_PY_MD5="5c838b0fbf72c66ced5c99723646b8f9"
-
-render_py_path() {
-    printf '%s/%s' "$(dirname "$CONF_FILE")" "render.py"
-}
-
-ensure_renderer() {
-    local p; p=$(render_py_path)
-    if [[ -f "$p" && "$(md5sum "$p" 2>/dev/null | cut -c1-32)" == "$RENDER_PY_MD5" ]]; then
-        return 0
-    fi
-    mkdir -p "$(dirname "$p")" || return 1
-    cat > "$p" <<'RENDER_PY_EOF'
+# config.json 与三份订阅产物全部由内嵌 render.py 从 env.conf 派生：Bash 只写状态，
+# 不再拼 JSON / YAML。Python 走 stdin 执行，不落盘、不需要版本号/拷贝同步。
+render_py() {
+    python3 - "$@" <<'RENDER_PY_EOF'
 #!/usr/bin/env python3
 """Simple-Box 渲染器：从 env.conf 一次产出 config.json 与三份订阅产物。
 
@@ -1492,7 +1480,7 @@ import sys
 
 FIELDS = ("TYPE", "SERVER", "PORT", "PASS", "SNI", "SKIP_CERT", "LABEL", "VL_UUID", "HY_PW")
 PROTO_LABEL = {"reality": "VLESS-Reality", "hy2": "Hysteria2"}
-CERT_DIR = "/etc/sing-box/cert"
+DEFAULT_CERT_DIR = "/etc/sing-box/cert"
 
 
 class Env:
@@ -1528,7 +1516,7 @@ def slot_tag(n, kind):
     return f"exit-{kind}" if n == 1 else f"exit{n}-{kind}"
 
 
-def build_config(env):
+def build_config(env, cert_dir=DEFAULT_CERT_DIR):
     """生成与历史实现逐字节等价的 config.json 结构。"""
     vl_port = env.get("VL_PORT")
     hy_port = env.get("HY_PORT")
@@ -1560,8 +1548,8 @@ def build_config(env):
             "type": "hysteria2", "tag": "hy2-in", "listen": "0.0.0.0",
             "listen_port": int(hy_port), "users": users,
             "tls": {"enabled": True,
-                    "certificate_path": f"{CERT_DIR}/fullchain.cer",
-                    "key_path": f"{CERT_DIR}/private.key"},
+                    "certificate_path": f"{cert_dir}/fullchain.cer",
+                    "key_path": f"{cert_dir}/private.key"},
         })
 
     outbounds = [{"type": "direct", "tag": "direct"}]
@@ -1734,11 +1722,12 @@ def main():
     ap.add_argument("--config")
     ap.add_argument("--web")
     ap.add_argument("--template", default="/etc/sing-box/template.yaml")
+    ap.add_argument("--cert-dir", default=DEFAULT_CERT_DIR)
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
 
     env = Env(a.env)
-    cfg = build_config(env)
+    cfg = build_config(env, a.cert_dir)
     text = json.dumps(cfg, ensure_ascii=False, indent=2)
     if a.dry_run:
         print(text)
@@ -1759,7 +1748,6 @@ if __name__ == "__main__":
     main()
 
 RENDER_PY_EOF
-    chmod 755 "$p" || return 1
 }
 
 # overlay_env KEY=VAL ...：把若干键覆盖到 env.conf 的临时副本，输出副本路径。
@@ -1851,10 +1839,9 @@ ensure_template() {
 
 # render_env [KEY=VAL ...]：重建 config.json；RENDER_WEB 非空时连订阅一起。
 render_env() {
-    ensure_renderer || return 1
     local ov; ov=$(prepare_env "$@") || return 1
-    python3 "$(render_py_path)" --env "$ov" --config "$CONF_FILE" \
-        ${RENDER_WEB:+--web "$RENDER_WEB"} --template "$TEMPLATE_FILE"
+    render_py --env "$ov" --config "$CONF_FILE" --template "$TEMPLATE_FILE" \
+        --cert-dir "${CERT_DIR:-/etc/sing-box/cert}" ${RENDER_WEB:+--web "$RENDER_WEB"}
     local rc=$?
     rm -f "$ov"
     return $rc

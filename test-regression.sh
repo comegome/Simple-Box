@@ -2957,6 +2957,7 @@ G49="$TMPD/g49"; mkdir -p "$G49/web"
 cp "$SCRIPT_DIR/tests/golden/env.conf" "$G49/env.conf"
 (
   ENV_FILE="$G49/env.conf"; CONF_FILE="$G49/config.json"; WEB_DIR="$G49/web"
+  CERT_DIR="/etc/sing-box/cert"
   TEMPLATE_FILE="$SCRIPT_DIR/tests/golden/template.yaml"
   # 清掉前面各组的全局残留，本组只以夹具 env 为准
   for _v in $(compgen -v 'EXIT' | grep -E '^EXIT[0-9]'); do unset "$_v"; done

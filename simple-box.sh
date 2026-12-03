@@ -1217,7 +1217,7 @@ print_io_status() {
         eshow="$SE_SERVER"
         _ip=$(timeout 2 getent ahostsv4 "$SE_SERVER" 2>/dev/null | awk '{print $1; exit}')
         [[ -n "$_ip" ]] && eshow="$_ip"
-        _name="Relay"; [[ "$n" != "1" ]] && _name="Relay $SE_LABEL"
+        _name="Relay $SE_LABEL"
         printf ' 出站 %-14s %s  %s  →  %s (%s)\n' "$_name" "${GREEN}[已启用]${PLAIN}" \
             "$ep" "$eshow" "$en"
     done

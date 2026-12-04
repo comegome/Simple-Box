@@ -3254,7 +3254,8 @@ ${GRAY}================= Clash 订阅地址配置 =================${PLAIN}"
                 verify_caddy_listening "$SUB_PORT" || true
 
                 echo -e "\n${GREEN}✓ 在线订阅地址已成功更新！${PLAIN}"
-                echo -e "当前在线订阅: ${CYAN}$(sub_scheme)://${target_host}:${SUB_PORT}/${new_token}/config.yaml${PLAIN}"
+                echo -e "当前在线订阅（Shadowrocket）: ${CYAN}$(sub_scheme)://${target_host}:${SUB_PORT}/${new_token}/links.txt${PLAIN}"
+                echo -e "当前在线订阅（Clash/Mihomo）: ${CYAN}$(sub_scheme)://${target_host}:${SUB_PORT}/${new_token}/config.yaml${PLAIN}"
                 echo -e "${YELLOW}提示: 订阅参数已更新，请在客户端 (如 ClashX.Meta) 中修改端口或更新订阅 URL。${PLAIN}"
                 read -r -p "按回车键返回..." dummy || true
                 load_env
@@ -4146,8 +4147,9 @@ menu() {
             local host=${TARGET_HOST:-${HY_DOMAIN:-$SERVER_IP}}
             local port=${SUB_PORT:-8444}
             echo -e "${GRAY}----------------------------------------------------${PLAIN}"
-            echo -e " Clash 订阅配置: ${CYAN}${proto}://${host}:${port}/${SUB_TOKEN}/config.yaml${PLAIN}"
-            echo -e " Clash 节点列表: ${CYAN}${proto}://${host}:${port}/${SUB_TOKEN}/provider.yaml${PLAIN}"
+            echo -e " Shadowrocket 通用订阅: ${CYAN}${proto}://${host}:${port}/${SUB_TOKEN}/links.txt${PLAIN}"
+            echo -e " Clash/Mihomo 订阅配置: ${CYAN}${proto}://${host}:${port}/${SUB_TOKEN}/config.yaml${PLAIN}"
+            echo -e " Clash/Mihomo 节点列表: ${CYAN}${proto}://${host}:${port}/${SUB_TOKEN}/provider.yaml${PLAIN}"
             if [[ "$proto" == "http" ]]; then
                 echo -e " ${YELLOW}✗ (无域名证书加密，建议在可信网络下更新)${PLAIN}"
             else

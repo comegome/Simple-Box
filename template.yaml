@@ -64,6 +64,7 @@ dns:
 
   # Fake-IP 过滤：仅对必须使用真实 IP 的局域网、NTP 及系统连通性检测放行
   fake-ip-filter:
+    - "+.ts.net"
     - "+.lan"
     - "+.local"
     - "+.arpa"
@@ -96,6 +97,9 @@ dns:
 
   # 4. 业务分流策略（自上而下按顺序匹配，严格遵循“先国外核心 -> 再海外大厂国内CDN -> 再国外通用 -> 最后纯国内”的顺序，与下方 rules 完全对齐）
   nameserver-policy:
+
+    # Tailscale MagicDNS：公网 DNS 查不到 *.ts.net，必须交给 tailnet 内的解析器
+    "+.ts.net": "100.88.88.88"
 
     "geosite:category-ads-all": "rcode://name_error"
     "geosite:private": "system"
@@ -164,6 +168,9 @@ rules:
   # DIRECT_SUFFIXES 注入到本段最前面，模板本身不内置任何私有域名。
   # 需要时在该文件里写：DIRECT_SUFFIXES="example.com"
   - DOMAIN-REGEX,^derp\d+[a-z]?\.tailscale\.com$,DIRECT
+  # Tailscale tailnet 地址段：直连，不走代理
+  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve
+  - DOMAIN-SUFFIX,ts.net,DIRECT
   
   # 1. 局域网与私有网络直连
   - GEOSITE,private,DIRECT

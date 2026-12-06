@@ -241,7 +241,7 @@ grep -q "^${BBR_MARK}" "$BBR_CONF" || return 0   # 不是自己的，不动
 `OUTBOUND_STRATEGY`（env.conf，可选）= 落地机连目标网站时优先哪个地址族。取值只能是 `""`（默认，不干预）/ `prefer_ipv4` / `prefer_ipv6` / `ipv4_only`，**空值不产生任何字段**，渲染结果与历史实现逐字节等价（回归 51.1 + 49.1 守这条）。
 
 - **只作用 `direct` 出站**：`build_config` 给 `direct` 加 `domain_resolver`，`exit<n>-out` 一个字段都不加，链式拨号行为不变（51.2 守）。
-- **注入 `dns.servers` 时必须同时给 `route.default_domain_resolver`**：1.14 起 outbound 用域名地址依赖解析器，entry 机的出口落点全是域名（`*.ducto.net`）。只加 `dns` 不加默认解析器，语义会从「无 DNS server → 系统解析」漂到别处（31 组的出口用例会变红）。
+- **加了 `dns.servers` 就同时写 `route.default_domain_resolver`（保守做法）**：1.14 起 outbound 用域名地址依赖解析器，entry 机的出口落点全是域名（`*.ducto.net`）。实测只加 `dns.servers`、不写默认解析器也能过 check——「只配一个 DNS server 时内核自动拿它当默认」；但那条捷径在多 server 时失效。反方向更硬：只写 `default_domain_resolver` 而没有同名 server tag 是 `FATAL: default domain resolver not found`。所以两者同时写：`dns` 提供解析器，`route.default_domain_resolver` 显式绑定。
 - **取值白名单写两层**：`write_env_config` 写库前拒绝（51.6），`build_config` 渲染前拒绝（51.4）。非法值在 sing-box 1.14 不是警告，是 `FATAL: unknown domain strategy`，等于节点起不来。
 - **重写 env.conf 必须保留**：走 `DIRECT_SUFFIXES` 同一条「从旧文件捞回」路径（51.5 守）。新键不加进 `state_overlay_args` 的话，菜单改一次别的参数就丢。这两个键都用 `${VAR+x}` 判定「未定义」而不是 `-z`：unset 才捞回旧值，显式空串（菜单选「默认」/ 输入 `-`）必须覆盖清空（51.8 / 52.1 守）。
 - **菜单入口在「2. 出站管理」→ 5**，不动主菜单与既有子项编号（§5）；保存走 `apply_exit_reload`——0 槽的落地机会因为它内部串了 `render_set` 而正确重建 config，用 `render_and_reload` 会漏渲染。

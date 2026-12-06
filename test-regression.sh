@@ -3150,6 +3150,48 @@ render_py --env "$G51B" --config "$G51/cleared.json" >/dev/null 2>&1
 _hasdns=$(python3 -c "import json;print('dns' in json.load(open('$G51/cleared.json')))" 2>/dev/null)
 [[ "$_hasdns" == "False" ]] && ok "51.8 清空后渲染不再注入 dns 段" || bad "51.8 清空后仍带 dns 段" "$_hasdns"
 
+group "52. 自有域名直连（DIRECT_SUFFIXES）"
+
+G52="$TMPD/g52"; mkdir -p "$G52"
+# 52.1 显式空串（菜单输入 - 清空）必须覆盖旧值
+cp "$SCRIPT_DIR/tests/golden/env.conf" "$G52/clear.conf"
+sed -i 's|^DIRECT_SUFFIXES=.*|DIRECT_SUFFIXES="derp.example.com pane.example.com"|' "$G52/clear.conf"
+grep -q '^DIRECT_SUFFIXES="derp.example.com pane.example.com"$' "$G52/clear.conf" || printf 'DIRECT_SUFFIXES="derp.example.com pane.example.com"\n' >> "$G52/clear.conf"
+( ENV_FILE="$G52/clear.conf"
+  DIRECT_SUFFIXES=""
+  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
+  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
+  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok52
+  hy_domain=""; target_host=203.0.113.11
+  write_env_config 2>/dev/null || true
+)
+_got521=$(grep '^DIRECT_SUFFIXES=' "$G52/clear.conf" | head -1)
+if [[ "$_got521" == 'DIRECT_SUFFIXES=""' ]]; then
+    ok "52.1 直连后缀可被显式清空"
+else
+    bad "52.1 直连后缀清不掉，旧值被捞回" "$_got521"
+fi
+
+# 52.2 反方向：未设置时必须保留旧值（菜单改其它参数不能丢）
+cp "$SCRIPT_DIR/tests/golden/env.conf" "$G52/keep.conf"
+# 夹具里可能已有 DIRECT_SUFFIXES，这里改成单值，避免追加出两行
+sed -i 's|^DIRECT_SUFFIXES=.*|DIRECT_SUFFIXES="derp.example.com"|' "$G52/keep.conf"
+grep -q '^DIRECT_SUFFIXES="derp.example.com"$' "$G52/keep.conf" || printf 'DIRECT_SUFFIXES="derp.example.com"\n' >> "$G52/keep.conf"
+( ENV_FILE="$G52/keep.conf"
+  unset DIRECT_SUFFIXES
+  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
+  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
+  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok52
+  hy_domain=""; target_host=203.0.113.11
+  write_env_config 2>/dev/null || true
+)
+_got522=$(grep '^DIRECT_SUFFIXES=' "$G52/keep.conf" | head -1)
+if [[ "$_got522" == 'DIRECT_SUFFIXES="derp.example.com"' ]]; then
+    ok "52.2 未设置时保留既有直连后缀"
+else
+    bad "52.2 未设置时丢失直连后缀" "$_got522"
+fi
+
 # ---------- 汇总 ----------
 printf '\n\033[1m================ 测试汇总 ================\033[0m\n'
 printf '通过: \033[32m%d\033[0m   失败: \033[31m%d\033[0m   总计: %d\n' "$PASS" "$FAIL" "$((PASS+FAIL))"

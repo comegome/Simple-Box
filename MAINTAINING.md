@@ -243,7 +243,7 @@ grep -q "^${BBR_MARK}" "$BBR_CONF" || return 0   # 不是自己的，不动
 - **只作用 `direct` 出站**：`build_config` 给 `direct` 加 `domain_resolver`，`exit<n>-out` 一个字段都不加，链式拨号行为不变（51.2 守）。
 - **注入 `dns.servers` 时必须同时给 `route.default_domain_resolver`**：1.14 起 outbound 用域名地址依赖解析器，entry 机的出口落点全是域名（`*.ducto.net`）。只加 `dns` 不加默认解析器，语义会从「无 DNS server → 系统解析」漂到别处（31 组的出口用例会变红）。
 - **取值白名单写两层**：`write_env_config` 写库前拒绝（51.6），`build_config` 渲染前拒绝（51.4）。非法值在 sing-box 1.14 不是警告，是 `FATAL: unknown domain strategy`，等于节点起不来。
-- **重写 env.conf 必须保留**：走 `DIRECT_SUFFIXES` 同一条「从旧文件捞回」路径（51.5 守）。新键不加进 `state_overlay_args` 的话，菜单改一次别的参数就丢。
+- **重写 env.conf 必须保留**：走 `DIRECT_SUFFIXES` 同一条「从旧文件捞回」路径（51.5 守）。新键不加进 `state_overlay_args` 的话，菜单改一次别的参数就丢。这两个键都用 `${VAR+x}` 判定「未定义」而不是 `-z`：unset 才捞回旧值，显式空串（菜单选「默认」/ 输入 `-`）必须覆盖清空（51.8 / 52.1 守）。
 - **菜单入口在「2. 出站管理」→ 5**，不动主菜单与既有子项编号（§5）；保存走 `apply_exit_reload`——0 槽的落地机会因为它内部串了 `render_set` 而正确重建 config，用 `render_and_reload` 会漏渲染。
 - **探活只在菜单里做一次**（`curl -6 … api6.ipify.org`），渲染路径保持确定性、无网络依赖（§四、§十）。探活失败只是黄字提示 + `confirm_yes` 二次确认，不拦。
 - 存量节点：env 里没有该键 = 默认行为，换脚本不需要改 env；第一次在菜单里保存时补上。

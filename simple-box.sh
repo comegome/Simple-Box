@@ -1938,7 +1938,8 @@ write_env_config() {
     # DIRECT_SUFFIXES 是部署方的私有配置（自有域名直连），重写时必须保留：
     # 优先用内存中的值，否则从旧文件里捞回来，避免菜单改配置时被清空。
     local direct_suffixes="${DIRECT_SUFFIXES:-}"
-    if [[ -z "$direct_suffixes" && -f "$ENV_FILE" ]]; then
+    # 同 OUTBOUND_STRATEGY：unset 才从旧文件捞回，显式空串（菜单输入 - 清空）必须生效
+    if [[ -z "${DIRECT_SUFFIXES+x}" && -f "$ENV_FILE" ]]; then
         direct_suffixes=$(grep -oP '^DIRECT_SUFFIXES="\K[^"]*' "$ENV_FILE" 2>/dev/null || true)
     fi
     # 出站地址族策略：部署方可选配置，重写时必须保留（同 DIRECT_SUFFIXES）。

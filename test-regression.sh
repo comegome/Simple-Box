@@ -3127,6 +3127,29 @@ else
     bad "51.7 出站菜单策略入口缺失或编号被改动"
 fi
 
+# 51.8 显式空串必须覆盖清空（unset 才保留旧值）
+G51B="$G51/clear.conf"
+cp "$SCRIPT_DIR/tests/golden/env.conf" "$G51B"
+printf 'OUTBOUND_STRATEGY="prefer_ipv6"\n' >> "$G51B"
+( ENV_FILE="$G51B"
+  OUTBOUND_STRATEGY=""
+  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
+  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
+  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok51
+  hy_domain=""; target_host=203.0.113.11
+  write_env_config 2>/dev/null || true
+)
+_got518=$(grep '^OUTBOUND_STRATEGY=' "$G51B" | head -1)
+if [[ "$_got518" == 'OUTBOUND_STRATEGY=""' ]]; then
+    ok "51.8 显式空串覆盖清空（菜单恢复默认生效）"
+else
+    bad "51.8 显式空串被旧值覆盖，菜单无法恢复默认" "$_got518"
+fi
+# 清空后渲染不得再带 dns 段
+render_py --env "$G51B" --config "$G51/cleared.json" >/dev/null 2>&1
+_hasdns=$(python3 -c "import json;print('dns' in json.load(open('$G51/cleared.json')))" 2>/dev/null)
+[[ "$_hasdns" == "False" ]] && ok "51.8 清空后渲染不再注入 dns 段" || bad "51.8 清空后仍带 dns 段" "$_hasdns"
+
 # ---------- 汇总 ----------
 printf '\n\033[1m================ 测试汇总 ================\033[0m\n'
 printf '通过: \033[32m%d\033[0m   失败: \033[31m%d\033[0m   总计: %d\n' "$PASS" "$FAIL" "$((PASS+FAIL))"

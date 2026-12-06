@@ -1945,7 +1945,9 @@ write_env_config() {
     # 取值白名单写在这里：非法值会让 sing-box 1.14 直接 FATAL 起不来，
     # 所以在写库前拦住，宁可报错也不落盘。
     local outbound_strategy="${OUTBOUND_STRATEGY:-}"
-    if [[ -z "$outbound_strategy" && -f "$ENV_FILE" ]]; then
+    # 用 +x 区分「未定义」与「显式空串」：菜单选「默认」会把变量设成 ""，
+    # 那种情况必须覆盖清空，而不是从旧文件捞回旧值。
+    if [[ -z "${OUTBOUND_STRATEGY+x}" && -f "$ENV_FILE" ]]; then
         outbound_strategy=$(grep -oP '^OUTBOUND_STRATEGY="\K[^"]*' "$ENV_FILE" 2>/dev/null || true)
     fi
     case "$outbound_strategy" in
@@ -4112,6 +4114,8 @@ outbound_strategy_menu() {
             fi
         else
             echo -e "${RED}✗ 写入或重载失败，配置未变更${PLAIN}"
+            # 回滚内存值，避免面板显示成未生效的新策略
+            OUTBOUND_STRATEGY="$cur"
         fi
         read -r -p "按回车键返回..." _ || true
         load_env

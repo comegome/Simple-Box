@@ -1223,8 +1223,11 @@ grep -qF 'provider.yaml 地址' "$TARGET" && grep -q 'exit_parse_url' "$TARGET" 
 
 # ---------- 20. 面板与 IPv6 清理 ----------
 group "20. 面板与 IPv6"
-_n_ipv6=$(grep -ci 'ipv6' "$TARGET" || true)
-[[ "$_n_ipv6" -eq 0 ]] && ok "20.1 脚本内已无 IPv6 代码" || bad "20.1 仍残留 IPv6" "$_n_ipv6 处"
+# 20.1 脚本不得探测/修改宿主机 IPv6（MAINTAINING 第十一节）。
+# 出站地址族策略（OUTBOUND_STRATEGY）是用户在菜单里显式选择的 sing-box 配置，
+# 不改宿主、不自动探测，属于该节的例外，因此这里只查宿主机层面的痕迹。
+_n_ipv6_host=$(grep -cE '/proc/sys/net/ipv6|net\.ipv6\.|disable-ipv6|sysctl[^|]*ipv6' "$TARGET" || true)
+[[ "$_n_ipv6_host" -eq 0 ]] && ok "20.1 脚本不探测/不修改宿主机 IPv6" || bad "20.1 仍残留宿主机 IPv6 处理" "$_n_ipv6_host 处"
 
 grep -q 'print_io_status' "$TARGET" && ok "20.2 面板使用入站/出站状态块" || bad "20.2 面板未使用状态块"
 _missing=""
@@ -3018,6 +3021,110 @@ if [[ "$_has_tpl" == "yes" ]] && grep -q 'ensure_template || true' "$TARGET"; th
     ok "50.5 ensure_template 存在且在订阅前调用"
 else
     bad "50.5 模板准备逻辑缺失"
+fi
+
+group "51. 出站地址族策略（OUTBOUND_STRATEGY）"
+
+G51="$TMPD/g51"; mkdir -p "$G51"
+_mk51() { # $1=策略值；空表示不写入
+    cp "$SCRIPT_DIR/tests/golden/env.conf" "$G51/env.conf"
+    [[ -n "${1:-}" ]] && printf 'OUTBOUND_STRATEGY="%s"\n' "$1" >> "$G51/env.conf"
+    return 0
+}
+_render51() { # 以夹具 env 为准渲染，忽略前序各组的全局残留
+    (
+      ENV_FILE="$G51/env.conf"; CONF_FILE="$G51/config.json"
+      CERT_DIR="/etc/sing-box/cert"
+      TEMPLATE_FILE="$SCRIPT_DIR/tests/golden/template.yaml"
+      for _v in $(compgen -v 'EXIT' | grep -E '^EXIT[0-9]'); do unset "$_v"; done
+      unset VL_PORT VL_SNI VL_UUID VL_PRIVKEY VL_PUBKEY VL_SHORTID VL_HANDSHAKE_HOST VL_HANDSHAKE_PORT
+      unset HY_PORT HY_PASS HY_DOMAIN PROTO_SET CERT_MODE CONNECT_HOST NODE_PREFIX SERVER_IP
+      unset SUB_TOKEN SUB_PORT DIRECT_SUFFIXES RENDER_WEB OUTBOUND_STRATEGY
+      render_env >/dev/null 2>&1
+    )
+}
+
+# 51.1 策略为空：产物必须与黄金夹具逐字节一致（零行为变化）
+_mk51 ""
+_render51
+if cmp -s "$SCRIPT_DIR/tests/golden/config.json" "$G51/config.json"; then
+    ok "51.1 空策略渲染与黄金夹具逐字节一致"
+else
+    bad "51.1 空策略改变了 config.json" "$(diff "$SCRIPT_DIR/tests/golden/config.json" "$G51/config.json" 2>/dev/null | head -3 | tr '\n' ' ')"
+fi
+
+# 51.2 prefer_ipv6：只注入 dns / route.default_domain_resolver / direct.domain_resolver
+_mk51 "prefer_ipv6"
+_render51
+_r51=$(python3 - "$G51/config.json" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1]))
+direct=[o for o in d["outbounds"] if o.get("tag")=="direct"][0]
+exits=[o for o in d["outbounds"] if o.get("tag","").startswith("exit")]
+print(d.get("dns")=={"servers":[{"type":"local","tag":"local"}]},
+      d["route"].get("default_domain_resolver")=="local",
+      direct.get("domain_resolver")=={"server":"local","strategy":"prefer_ipv6"},
+      all("domain_resolver" not in o for o in exits))
+PY
+)
+if [[ "$_r51" == "True True True True" ]]; then
+    ok "51.2 prefer_ipv6 注入 dns / 默认解析器 / direct 策略，出口单元不受影响"
+else
+    bad "51.2 prefer_ipv6 注入不符合预期" "$_r51"
+fi
+
+# 51.3 ipv4_only 合法且只作用 direct
+_mk51 "ipv4_only"
+_render51
+_r53=$(python3 -c "import json;d=json.load(open('$G51/config.json'));print([o for o in d['outbounds'] if o.get('tag')=='direct'][0].get('domain_resolver',{}).get('strategy'))" 2>/dev/null)
+[[ "$_r53" == "ipv4_only" ]] && ok "51.3 ipv4_only 合法渲染" || bad "51.3 ipv4_only 渲染异常" "$_r53"
+
+# 51.4 非法值：渲染必须失败（sing-box 1.14 会 FATAL 起不来）
+_mk51 "bogus_value"
+if _render51; then
+    bad "51.4 非法策略未被渲染器拒绝"
+else
+    ok "51.4 非法策略被渲染器拒绝"
+fi
+
+# 51.5 重写 env.conf 时 OUTBOUND_STRATEGY 必须保留
+grep -q 'OUTBOUND_STRATEGY="prefer_ipv6"' "$G51/env.conf" 2>/dev/null || printf 'OUTBOUND_STRATEGY="prefer_ipv6"\n' >> "$G51/env.conf"
+( ENV_FILE="$G51/env.conf"
+  unset OUTBOUND_STRATEGY
+  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
+  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
+  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok51
+  hy_domain=""; target_host=203.0.113.11
+  write_env_config 2>/dev/null || true
+)
+if grep -qx 'OUTBOUND_STRATEGY="prefer_ipv6"' "$G51/env.conf"; then
+    ok "51.5 重写 env.conf 后策略未丢失"
+else
+    bad "51.5 重写 env.conf 丢失 OUTBOUND_STRATEGY" "$(grep -c OUTBOUND_STRATEGY "$G51/env.conf" 2>/dev/null)"
+fi
+
+# 51.6 write_env_config 拒绝非法值
+( ENV_FILE="$G51/bad.conf"
+  OUTBOUND_STRATEGY="bogus_value"
+  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
+  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
+  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok51
+  hy_domain=""; target_host=203.0.113.11
+  write_env_config 2>/dev/null
+)
+if [[ $? -ne 0 && ! -f "$G51/bad.conf" ]]; then
+    ok "51.6 非法策略被 write_env_config 拒绝且不落盘"
+else
+    bad "51.6 非法策略被写进了 env.conf"
+fi
+
+# 51.7 菜单项：出站管理子菜单含策略入口，且不破坏原有编号
+_me51=$(awk '/^menu_exit\(\) \{/,/^}/' "$TARGET")
+if grep -q '5. 出站地址族策略' <<<"$_me51" && grep -q '1. 查看出站详情' <<<"$_me51" \
+   && grep -q '4. 删除出口' <<<"$_me51" && ! grep -q '切换出站协议' <<<"$_me51"; then
+    ok "51.7 出站菜单新增 5. 出站地址族策略（原 1-4 编号未动）"
+else
+    bad "51.7 出站菜单策略入口缺失或编号被改动"
 fi
 
 # ---------- 汇总 ----------

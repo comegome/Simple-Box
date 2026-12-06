@@ -1565,9 +1565,26 @@ def build_config(env, cert_dir=DEFAULT_CERT_DIR):
         })
         rules.append({"auth_user": [f"exit{n}"], "outbound": tag})
 
-    return {"log": {"disabled": False, "level": "warn", "timestamp": True},
-            "inbounds": inbounds, "outbounds": outbounds,
-            "route": {"rules": rules, "final": "direct"}}
+    # 出站地址族策略（可选）：只作用于 direct 出站，不影响 exit<n>-out 拨号。
+    # 空值时一个字段都不产生，保持与历史实现逐字节等价（黄金夹具契约）。
+    strategy = (env.get("OUTBOUND_STRATEGY") or "").strip()
+    if strategy not in ("", "prefer_ipv4", "prefer_ipv6", "ipv4_only"):
+        raise SystemExit(f"OUTBOUND_STRATEGY 取值非法: {strategy!r}")
+    if strategy:
+        outbounds[0]["domain_resolver"] = {"server": "local", "strategy": strategy}
+
+    route = {"rules": rules, "final": "direct"}
+    if strategy:
+        # 1.14 起 outbound 用域名地址时依赖 domain_resolver / default_domain_resolver。
+        # 一旦注入 dns.servers，entry 机的 exit<n>-out 就必须显式给出默认解析器；
+        # 这里指向不带 strategy 的 local，出口拨号行为不变，只有 direct 走策略。
+        route["default_domain_resolver"] = "local"
+
+    cfg = {"log": {"disabled": False, "level": "warn", "timestamp": True},
+           "inbounds": inbounds, "outbounds": outbounds, "route": route}
+    if strategy:
+        cfg["dns"] = {"servers": [{"type": "local", "tag": "local"}]}
+    return cfg
 
 
 def is_ip(s):
@@ -1791,7 +1808,7 @@ state_overlay_args() {
     local v n f
     for v in PROTO_SET VL_PORT VL_SNI VL_UUID VL_PRIVKEY VL_PUBKEY VL_SHORTID \
              HY_PORT HY_PASS HY_DOMAIN CONNECT_HOST NODE_PREFIX SERVER_IP CERT_MODE \
-             DIRECT_SUFFIXES SUB_TOKEN EXIT_SLOTS_MAX; do
+             DIRECT_SUFFIXES SUB_TOKEN EXIT_SLOTS_MAX OUTBOUND_STRATEGY; do
         [[ -n "${!v+x}" ]] && printf '%s=%s\n' "$v" "${!v:-}"
     done
     for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
@@ -1924,6 +1941,21 @@ write_env_config() {
     if [[ -z "$direct_suffixes" && -f "$ENV_FILE" ]]; then
         direct_suffixes=$(grep -oP '^DIRECT_SUFFIXES="\K[^"]*' "$ENV_FILE" 2>/dev/null || true)
     fi
+    # 出站地址族策略：部署方可选配置，重写时必须保留（同 DIRECT_SUFFIXES）。
+    # 取值白名单写在这里：非法值会让 sing-box 1.14 直接 FATAL 起不来，
+    # 所以在写库前拦住，宁可报错也不落盘。
+    local outbound_strategy="${OUTBOUND_STRATEGY:-}"
+    if [[ -z "$outbound_strategy" && -f "$ENV_FILE" ]]; then
+        outbound_strategy=$(grep -oP '^OUTBOUND_STRATEGY="\K[^"]*' "$ENV_FILE" 2>/dev/null || true)
+    fi
+    case "$outbound_strategy" in
+        ""|prefer_ipv4|prefer_ipv6|ipv4_only) ;;
+        *)
+            echo -e "${RED}内部错误: OUTBOUND_STRATEGY 取值非法 (${outbound_strategy})，已中止写入 ${ENV_FILE}。${PLAIN}" >&2
+            return 1
+            ;;
+    esac
+    OUTBOUND_STRATEGY="$outbound_strategy"
     # 所有槽统一写 EXIT<n>_*，由循环统一写出，加槽位只需要改 EXIT_SLOTS_MAX。
     local _env_tmp
     _env_tmp=$(mktemp "${ENV_FILE}.tmp.XXXXXX") || {
@@ -1951,6 +1983,7 @@ SUB_TOKEN="$(_env_dq "${sub_token}")"
 CERT_MODE="$(_env_dq "${CERT_MODE:-selfsigned}")"
 PROTO_SET="$(_env_dq "${PROTO_SET}")"
 DIRECT_SUFFIXES="$(_env_dq "${direct_suffixes}")"
+OUTBOUND_STRATEGY="$(_env_dq "${outbound_strategy}")"
 EOF
         for ((_n = 1; _n <= EXIT_SLOTS_MAX; _n++)); do
             for _f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW; do
@@ -4027,6 +4060,64 @@ exit_delete() {
     read -r -p "按回车返回..." _ || true
 }
 
+# 出站地址族策略：只作用于 direct 出站（落地机连目标网站），
+# 不影响 exit<n>-out 的拨号解析。空值 = 不干预，与历史行为一致。
+outbound_strategy_menu() {
+    load_env
+    sync_env_locals
+    while true; do
+        local cur="${OUTBOUND_STRATEGY:-}" label
+        case "$cur" in
+            "")            label="默认（交给系统解析）" ;;
+            prefer_ipv4)   label="优先 IPv4" ;;
+            prefer_ipv6)   label="优先 IPv6" ;;
+            ipv4_only)     label="仅 IPv4（屏蔽坏 IPv6）" ;;
+            *)             label="$cur" ;;
+        esac
+        [ -t 1 ] && clear
+        echo -e "${GRAY}============= 出站地址族策略 =============${PLAIN}"
+        echo -e " 当前: ${CYAN}${label}${PLAIN}"
+        echo -e " ${GRAY}只作用于 direct 出站（连目标网站），不影响 exit 拨号。${PLAIN}"
+        echo " 1. 默认（不干预）"
+        echo " 2. 优先 IPv4"
+        echo " 3. 优先 IPv6"
+        echo " 4. 仅 IPv4（屏蔽坏 IPv6）"
+        echo " 0. 返回"
+        echo -e "${GRAY}==========================================${PLAIN}"
+        local opt="" v="" _set=0
+        ask "请输入选项 [0-4]: " opt
+        [[ "$ASK_EOF" == "1" ]] && break
+        case "$opt" in
+            1) v="" ;;
+            2) v="prefer_ipv4" ;;
+            3) v="prefer_ipv6" ;;
+            4) v="ipv4_only" ;;
+            0) break ;;
+            *) echo -e "${RED}无效选项${PLAIN}"; sleep 1; continue ;;
+        esac
+        _set=1
+        # 软探活：只在菜单里做，渲染路径保持确定性、无网络依赖
+        if [[ "$v" == "prefer_ipv6" ]] && ! curl -6 -fsS -m 3 https://api6.ipify.org >/dev/null 2>&1; then
+            echo -e "${YELLOW}⚠ 本机 IPv6 探活失败：双栈站点会先等 200-300ms 再回退 IPv4。${PLAIN}"
+            confirm_yes "仍要开启？[y/N]: " || { echo -e "${GRAY}已取消，未做修改。${PLAIN}"; sleep 1; continue; }
+        fi
+        [[ "$_set" == "1" ]] || continue
+        OUTBOUND_STRATEGY="$v"
+        # 走现成的 apply_exit_reload：0 槽（落地/直连机）与多槽机都会重建 config.json
+        if apply_exit_reload; then
+            if [[ -n "$v" ]]; then
+                echo -e "${GREEN}✓ 已保存：出站策略 ${CYAN}${v}${PLAIN}"
+            else
+                echo -e "${GREEN}✓ 已恢复默认（不干预解析）${PLAIN}"
+            fi
+        else
+            echo -e "${RED}✗ 写入或重载失败，配置未变更${PLAIN}"
+        fi
+        read -r -p "按回车键返回..." _ || true
+        load_env
+    done
+}
+
 menu_exit() {
     while true; do
         load_env
@@ -4049,16 +4140,18 @@ menu_exit() {
         echo " 2. 新增出口"
         echo " 3. 编辑出口"
         echo " 4. 删除出口"
+        echo " 5. 出站地址族策略（IPv4/IPv6）"
         echo " 0. 返回主菜单"
         echo -e "${GRAY}================================================${PLAIN}"
         local opt=""
-        ask "请输入选项 [0-4]: " opt
+        ask "请输入选项 [0-5]: " opt
         [[ "$ASK_EOF" == "1" ]] && break
         case "$opt" in
             1) exit_detail ;;
             2) exit_add ;;
             3) exit_edit ;;
             4) exit_delete ;;
+            5) outbound_strategy_menu ;;
             0) break ;;
             *) echo -e "${RED}无效选项${PLAIN}"; sleep 1 ;;
         esac

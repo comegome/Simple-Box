@@ -159,6 +159,8 @@ grep -q "^${BBR_MARK}" "$BBR_CONF" || return 0   # 不是自己的，不动
 
 4.x 起脚本不再探测也不再改 IPv6（纯 IPv4 架构，不读 `/etc/sysctl.d/99-disable-ipv6.conf` 也不写）。遇到上面这种「双栈域名比 `curl -4` 慢 200ms 以上」的现象，按主机问题处理：确认 `ping6` / `curl -6` 是否真的不通，需要就由运维在系统层关掉 IPv6，脚本不代劳。
 
+**唯一的例外是「出站地址族策略」（见第十八节）**：那是用户在菜单里显式选择的一条 sing-box 配置，不改宿主机、不在渲染路径做任何探测；只在菜单切换 `prefer_ipv6` 时用 `curl -6` 做一次软告警，不拦截。回归 20.1 因此只查宿主机层面的痕迹（`/proc/sys/net/ipv6`、`net.ipv6.`、`disable-ipv6`），不禁止出现 `prefer_ipv6` 这类取值。
+
 ## 十二、升级路径不能在活节点上测，raw 有 CDN 缓存
 
 `reinstall_with_latest` 用 `cmp -s` 判断「仓库版本是否等于本地」，但 raw.githubusercontent.com 有 CDN 缓存，push 之后几分钟内仍会返回旧内容。结果是「本地已是最新」被误判成「有新版本」，把旧脚本装回去再跑一遍安装向导。
@@ -233,6 +235,18 @@ grep -q "^${BBR_MARK}" "$BBR_CONF" || return 0   # 不是自己的，不动
 - 面板：不在集合里的协议显示 `[未安装]`；在集合内但配置缺 inbound 显示 `[配置缺失]`（= 渲染失败，重装）。
 - 套件 15.13–15.15（三种集合）、16.x（安装期检查）、27.x（`PROTO_SET` 只由 `ask_proto_set` 与 `write_env_config` 赋值）、35.6 守这些。变异自检：让 `render_set` 无视集合、删掉 env 落库行、让 `hy2_cert_sync` 缺证书放行，三处都应变红。
 - 存量节点（env 里没有 `PROTO_SET`）默认按「两个都装」跑，换脚本不需要改 env；这个字段会在下一次写 env（改订阅参数 / 重装）时补上。
+
+## 十八、出站地址族策略是运行期的显式选择
+
+`OUTBOUND_STRATEGY`（env.conf，可选）= 落地机连目标网站时优先哪个地址族。取值只能是 `""`（默认，不干预）/ `prefer_ipv4` / `prefer_ipv6` / `ipv4_only`，**空值不产生任何字段**，渲染结果与历史实现逐字节等价（回归 51.1 + 49.1 守这条）。
+
+- **只作用 `direct` 出站**：`build_config` 给 `direct` 加 `domain_resolver`，`exit<n>-out` 一个字段都不加，链式拨号行为不变（51.2 守）。
+- **注入 `dns.servers` 时必须同时给 `route.default_domain_resolver`**：1.14 起 outbound 用域名地址依赖解析器，entry 机的出口落点全是域名（`*.ducto.net`）。只加 `dns` 不加默认解析器，语义会从「无 DNS server → 系统解析」漂到别处（31 组的出口用例会变红）。
+- **取值白名单写两层**：`write_env_config` 写库前拒绝（51.6），`build_config` 渲染前拒绝（51.4）。非法值在 sing-box 1.14 不是警告，是 `FATAL: unknown domain strategy`，等于节点起不来。
+- **重写 env.conf 必须保留**：走 `DIRECT_SUFFIXES` 同一条「从旧文件捞回」路径（51.5 守）。新键不加进 `state_overlay_args` 的话，菜单改一次别的参数就丢。
+- **菜单入口在「2. 出站管理」→ 5**，不动主菜单与既有子项编号（§5）；保存走 `apply_exit_reload`——0 槽的落地机会因为它内部串了 `render_set` 而正确重建 config，用 `render_and_reload` 会漏渲染。
+- **探活只在菜单里做一次**（`curl -6 … api6.ipify.org`），渲染路径保持确定性、无网络依赖（§四、§十）。探活失败只是黄字提示 + `confirm_yes` 二次确认，不拦。
+- 存量节点：env 里没有该键 = 默认行为，换脚本不需要改 env；第一次在菜单里保存时补上。
 
 ## 验证清单
 

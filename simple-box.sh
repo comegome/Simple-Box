@@ -33,6 +33,11 @@ load_env() {
 TEMPLATE_FILE="${CONF_DIR}/template.yaml"
 
 SCRIPT_URL="https://raw.githubusercontent.com/comegome/Simple-Box/main/simple-box.sh"
+# 升级走「API 取 commit SHA → 拉不可变路径」：raw 的 main 分支受 Fastly 缓存影响
+# （默认忽略客户端 Cache-Control，query string 也不保证穿透旧缓存），刚 push 完
+# 可能拿到旧内容，把新脚本静默降级。SHA 路径的内容不可变。
+SCRIPT_REPO_RAW="https://raw.githubusercontent.com/comegome/Simple-Box"
+GITHUB_API_COMMITS="https://api.github.com/repos/comegome/Simple-Box/commits/main"
 
 # acme.sh 的 SAVED_CF_Token 是「每个 home 一份」，不是每个域名一份：同一个 home
 # 里同时挂接入域（ducto.net）和内容域（yuzhaizu.com）时，后签的那个覆盖前者，
@@ -1373,14 +1378,41 @@ install_simbo_command() {
     fi
 }
 
+# 解析 main 分支最新提交 SHA。
+# 不能只拉 raw/main：前端是 Fastly，客户端 Cache-Control 会被忽略，query string
+# 也不保证穿透旧缓存——刚 push 完可能拉到旧内容，把新脚本静默降级成旧脚本。
+# <sha>/simple-box.sh 是不可变路径，不存在这个窗口。
+resolve_script_sha() {
+    local body sha
+    body=$(curl -fsSL --max-time 15 \
+        -H 'Accept: application/vnd.github+json' \
+        -H 'User-Agent: simple-box-updater' \
+        "${GITHUB_API_COMMITS}" 2>/dev/null) || return 1
+    # API 返回的是紧凑单行 JSON，不要用行首 sed 去切（行首是 `{`，会匹配不到）；
+    # 也不要贪婪匹配——响应里还有 tree/file 的 sha，只有顶层第一个才是 commit。
+    sha=$(printf '%s' "$body" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("sha",""))' 2>/dev/null) || return 1
+    [[ $sha =~ ^[0-9a-f]{40}$ ]] || return 1
+    printf '%s' "$sha"
+}
+
 # 拉取仓库最新脚本到指定路径
 # 返回 0 表示拿到了一份完整可用的脚本，1 表示网络失败或内容不可信
+# 成功时把实际版本写进全局 FETCHED_SCRIPT_SHA（API 失败回退 main 时为空）
 fetch_latest_script() {
     local dest="${1:-}"
     [[ -z "$dest" ]] && return 1
-    local tmp="${dest}.dl.$$"
+    local tmp="${dest}.dl.$$" sha="" url=""
+    FETCHED_SCRIPT_SHA=""
 
-    curl -fsSL --max-time 20 "$SCRIPT_URL" -o "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
+    if sha=$(resolve_script_sha); then
+        url="${SCRIPT_REPO_RAW}/${sha}/simple-box.sh"
+        echo -e "${GRAY}目标版本: ${sha:0:7}${PLAIN}" >&2
+    else
+        url="$SCRIPT_URL"
+        echo -e "${YELLOW}GitHub API 不可用或已限流，回退 raw/main（可能受 CDN 缓存影响）${PLAIN}" >&2
+    fi
+
+    curl -fsSL --max-time 20 "$url" -o "$tmp" 2>/dev/null || { rm -f "$tmp"; return 1; }
 
     # 必须是一份完整的 bash 脚本：非空 + 语法通过 + 含标志串。
     # 否则可能把 404 页面、限流提示或半截下载当成脚本执行。
@@ -1392,11 +1424,52 @@ fetch_latest_script() {
     fi
 
     mv -f "$tmp" "$dest"
+    FETCHED_SCRIPT_SHA="$sha"
 }
 
-# 主菜单选项 5：先取仓库最新脚本，有更新就切换过去再用新版继续安装
-# 这样「重装」同时承担了「升级脚本」的职责，用户无需手动 curl 覆盖
-reinstall_with_latest() {
+# 用磁盘上的最新脚本起新进程执行子命令。
+# 菜单进程可能来自刚被替换掉的旧脚本（内存里是旧 render_py），直接调用
+# render_set / install_node 等于没换脚本。所有「换脚本后立即生效」的动作都走这里。
+_simbo_run_disk() {
+    local sub="${1:-}" target="/usr/local/share/simple-box/simple-box.sh"
+    [[ -z "$sub" ]] && return 1
+    if [[ -f "$target" ]]; then
+        bash "$target" "$sub"
+    else
+        bash "${BASH_SOURCE[0]:-$0}" "$sub"
+    fi
+}
+
+# 主菜单 5：更新脚本 / 仅重渲染 / 完整重装。
+# 三件事必须分开：只换脚本不等于重装；重装也不能拿来代替换脚本。
+menu_script_upgrade() {
+    local opt=""
+    echo -e "${GRAY}----------------------------------------------------${PLAIN}"
+    echo -e " 1. 更新脚本（按最新 SHA 拉取；可选立即重渲染）"
+    echo -e " 2. 仅重渲染配置与订阅（不联网、不走安装向导）"
+    echo -e " 3. 完整重装向导（默认沿用凭据）"
+    echo -e " 0. 返回"
+    echo -e "${GRAY}----------------------------------------------------${PLAIN}"
+    read -r -p "请输入选项 [0-3]: " opt || opt="0"
+    case "$opt" in
+        1) update_script_only || true ;;
+        2) _simbo_run_disk regen || true ;;
+        3)
+            local yn=""
+            ask "完整重装会重走协议集合/端口/证书/站点翻转，默认沿用凭据。继续？(y/N): " yn
+            if [[ "$yn" == "y" || "$yn" == "Y" ]]; then
+                _simbo_run_disk install || true
+            else
+                echo -e "${GRAY}已取消。${PLAIN}"
+            fi
+            ;;
+        0|"") return 0 ;;
+        *) echo -e "${YELLOW}无效选项${PLAIN}" ;;
+    esac
+}
+
+# 只换脚本：按不可变 SHA 拉取 → 备份旧脚本 → 覆盖 → 询问是否用新进程重渲染
+update_script_only() {
     local share_dir="/usr/local/share/simple-box"
     local target="${share_dir}/simple-box.sh"
     local latest
@@ -1407,28 +1480,29 @@ reinstall_with_latest() {
     if ! fetch_latest_script "$latest"; then
         rm -f "$latest"
         echo -e "${RED}获取最新脚本失败，已中止，没有动任何配置。${PLAIN}"
-        echo -e "${YELLOW}不能回退到重装：会轮换密钥，客户端配置全部失效。${PLAIN}"
-        echo -e "${GRAY}排查：仓库是否私有 / 能否访问 raw.githubusercontent.com / 手动覆盖 ${target}${PLAIN}"
+        echo -e "${YELLOW}拉取失败不会改动任何配置；可重试，或手工覆盖 ${target}。${PLAIN}"
+        echo -e "${GRAY}（重装默认沿用凭据，但它会重走安装期步骤，不能拿来代替换脚本）${PLAIN}"
         return 1
     fi
+    local ver="${FETCHED_SCRIPT_SHA:0:7}"
 
     if [[ -f "$target" ]] && cmp -s "$latest" "$target"; then
         rm -f "$latest"
-        echo -e "${GREEN}当前已是最新脚本，无需升级。${PLAIN}"
-        echo -e "${YELLOW}重装默认沿用现有凭据（客户端无需改动）；需要换凭据可在向导里选轮换。${PLAIN}"
-        local again=""
-        ask "仍要重装吗？(y/N): " again
-        if [[ "$again" != "y" && "$again" != "Y" ]]; then
-            echo -e "${GRAY}已取消，节点保持原样。${PLAIN}"
-            return 0
+        echo -e "${GREEN}当前已是最新脚本${ver:+（${ver}）}，无需更换。${PLAIN}"
+        local yn=""
+        ask "是否仅重渲染配置与订阅？(y/N): " yn
+        if [[ "$yn" == "y" || "$yn" == "Y" ]]; then
+            _simbo_run_disk regen
         fi
-        echo -e "${YELLOW}正在重装...${PLAIN}"
-        install_node || true
         return 0
     fi
 
-    echo -e "${GREEN}检测到仓库有新版本，正在更新脚本...${PLAIN}"
     mkdir -p "$share_dir"
+    local backup="${target}.bak.$(date +%Y%m%d-%H%M%S)"
+    if [[ -f "$target" ]]; then
+        cp -f "$target" "$backup" 2>/dev/null || true
+        chmod 755 "$backup" 2>/dev/null || true
+    fi
     if ! install -m 755 "$latest" "$target" 2>/dev/null && ! cp -f "$latest" "$target"; then
         rm -f "$latest"
         echo -e "${RED}脚本更新失败（磁盘只读？），已中止，没有动任何配置。${PLAIN}"
@@ -1438,20 +1512,95 @@ reinstall_with_latest() {
     rm -f "$latest"
     ln -sf "$target" /usr/local/bin/simbo
 
-    echo -e "${GREEN}脚本已更新到最新版本。${PLAIN}"
-    echo -e "${YELLOW}重装默认沿用现有凭据（客户端无需改动）；需要换凭据可在向导里选轮换。${PLAIN}"
-    local do_reinstall=""
-    ask "是否现在重装？(y/N): " do_reinstall
-    if [[ "$do_reinstall" != "y" && "$do_reinstall" != "Y" ]]; then
-        echo -e "${GRAY}已跳过重装，节点配置未改动。输入 simbo 打开面板即可使用新脚本。${PLAIN}"
+    echo -e "${GREEN}脚本已更新${ver:+到 ${ver}}。${PLAIN}"
+    if [[ -f "$backup" ]]; then
+        echo -e "${GRAY}旧脚本备份: ${backup}${PLAIN}"
+    fi
+    echo -e "${YELLOW}新脚本的渲染逻辑要重渲染后才生效。${PLAIN}"
+    local yn=""
+    ask "是否立即用新脚本重渲染配置与订阅？(Y/n): " yn
+    if [[ "$yn" == "n" || "$yn" == "N" ]]; then
+        echo -e "${GRAY}已跳过重渲染：脚本是新的，产物仍是旧版。可稍后选「2. 仅重渲染」。${PLAIN}"
         return 0
     fi
-
-    echo -e "${YELLOW}正在用新版本重装...${PLAIN}"
-    # 用新脚本接管当前进程：确保后续交互逻辑与提示都来自新版本，
-    # 而不是内存里这份旧代码（否则装完菜单仍是旧的）
-    exec bash "$target" install
+    # 必须新进程执行：当前进程内存里是旧脚本的 render_py，直接调用等于没换
+    bash "$target" regen
 }
+
+# 仅重渲染：备份四份产物 → 重渲染 → 比对 md5。
+# 只报告哪些文件变了与备份路径，不打印内容或 diff——产物里有私钥、密码和订阅 token。
+regen_config() {
+    if [[ ! -f "$ENV_FILE" ]]; then
+        echo -e "${RED}未找到 ${ENV_FILE}，这台机器还没安装 Simple-Box。${PLAIN}"
+        return 1
+    fi
+    load_env || { echo -e "${RED}读取 ${ENV_FILE} 失败。${PLAIN}"; return 1; }
+    sync_env_locals
+
+    local backup_dir="/etc/sing-box/backup/regen-$(date +%Y%m%d-%H%M%S)"
+    mkdir -p "$backup_dir" || { echo -e "${RED}无法创建备份目录 ${backup_dir}${PLAIN}"; return 1; }
+    chmod 700 "$backup_dir" 2>/dev/null || true
+
+    local -a files=("$CONF_FILE")
+    local -a names=("config.json")
+    local f
+    for f in config.yaml provider.yaml links.txt; do
+        if [[ -f "$WEB_DIR/$SUB_TOKEN/$f" ]]; then
+            files+=("$WEB_DIR/$SUB_TOKEN/$f")
+            names+=("web/<token>/$f")
+        fi
+    done
+
+    local i
+    for i in "${!files[@]}"; do
+        if [[ -f "${files[$i]}" ]]; then
+            cp -f "${files[$i]}" "$backup_dir/$(basename "${files[$i]}")" 2>/dev/null || true
+            chmod 600 "$backup_dir/$(basename "${files[$i]}")" 2>/dev/null || true
+        fi
+    done
+
+    local -a before=()
+    for i in "${!files[@]}"; do
+        before[$i]=$(md5sum "${files[$i]}" 2>/dev/null | cut -d' ' -f1) || true
+    done
+
+    echo -e "正在重渲染配置与订阅..."
+    if ! render_set; then
+        echo -e "${RED}写入 config.json 失败，未改动运行态。${PLAIN}"
+        return 1
+    fi
+    if ! render_and_reload; then
+        echo -e "${RED}应用失败（配置已落盘，服务可能仍是旧的）。备份: ${backup_dir}${PLAIN}"
+        return 1
+    fi
+
+    echo -e "${GREEN}重渲染完成。${PLAIN}"
+    local changed=0 after
+    for i in "${!files[@]}"; do
+        after=$(md5sum "${files[$i]}" 2>/dev/null | cut -d' ' -f1) || true
+        if [[ "${before[$i]}" == "$after" ]]; then
+            echo -e "  ${names[$i]}  未变"
+        else
+            echo -e "  ${YELLOW}${names[$i]}  已变  ${before[$i]:0:8} → ${after:0:8}${PLAIN}"
+            changed=$((changed+1))
+        fi
+    done
+    if [[ $changed -eq 0 ]]; then
+        echo -e "${GREEN}四份产物逐字节不变。${PLAIN}"
+    else
+        echo -e "${YELLOW}${changed} 份产物发生变化；完整内容只在备份里，未打印。${PLAIN}"
+    fi
+    echo -e "${GRAY}备份: ${backup_dir}（700，含凭据，勿外传）${PLAIN}"
+
+    # 只保留最近 5 份 regen 备份
+    ls -1dt /etc/sing-box/backup/regen-* 2>/dev/null | tail -n +6 | while read -r old; do
+        rm -rf "$old"
+    done
+    return 0
+}
+
+# 兼容旧入口名（回归按函数名定位）
+reinstall_with_latest() { menu_script_upgrade; }
 
 # 部署与配置主函数
 # 集中生成 sing-box 服务端配置文件
@@ -4260,7 +4409,7 @@ menu() {
         echo -e " 2. 出站管理"
         echo -e " 3. 订阅地址配置"
         echo -e " 4. sing-box 内核管理"
-        echo -e " 5. 脚本升级"
+        echo -e " 5. 脚本升级 / 重装"
         echo -e " 6. 脚本卸载"
         echo -e " 7. 伪装站点"
         echo -e " 0. 退出控制台"
@@ -4306,6 +4455,7 @@ if [[ -z "$_ENTRY_SRC" || "$_ENTRY_SRC" == "$0" ]]; then
     export OS_NAME
     case "${1:-}" in
         install|reinstall) install_node || exit 1 ;;
+        regen) regen_config || exit 1 ;;
         "")
             # 判定依据只能是「配置是否存在」，不能看二进制：
             # 卸载会删配置目录，但残留的 sing-box 二进制（或旧版本卸载未清理）会让

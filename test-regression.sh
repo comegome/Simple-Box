@@ -3192,6 +3192,74 @@ else
     bad "52.2 未设置时丢失直连后缀" "$_got522"
 fi
 
+# ---------- 53. 菜单 5：更新脚本 / 仅重渲染 / 重装 ----------
+group "53. 菜单 5 拆分与不可变拉取"
+
+grep -q '^resolve_script_sha()' "$TARGET" \
+    && ok "53.1 resolve_script_sha 已定义" \
+    || bad "53.1 resolve_script_sha 缺失"
+
+grep -q 'SCRIPT_REPO_RAW}/${sha}/simple-box.sh' "$TARGET" \
+    && ok "53.2 fetch 走不可变 SHA 路径" \
+    || bad "53.2 fetch 未按 SHA 拉取"
+
+_fetch_body=$(sed -n '/^fetch_latest_script()/,/^}/p' "$TARGET")
+if grep -q 'resolve_script_sha' <<<"$_fetch_body"; then
+    ok "53.3 fetch 调用 resolve_script_sha"
+else
+    bad "53.3 fetch 未解析 SHA"
+fi
+
+grep -q '^menu_script_upgrade()' "$TARGET" \
+    && ok "53.4 三子项菜单已定义" \
+    || bad "53.4 三子项菜单缺失"
+
+for _t in '更新脚本（按最新 SHA 拉取' '仅重渲染配置与订阅' '完整重装向导'; do
+    grep -qF "$_t" "$TARGET" \
+        && ok "53.5 菜单含: $_t" \
+        || bad "53.5 菜单缺: $_t"
+done
+
+grep -q '^regen_config()' "$TARGET" \
+    && ok "53.6 regen_config 已定义" \
+    || bad "53.6 regen_config 缺失"
+
+grep -q 'bash "\$target" regen' "$TARGET" \
+    && ok "53.7 换脚本后走新进程 regen" \
+    || bad "53.7 换脚本后未走新进程"
+
+if sed -n '/^regen_config()/,/^}/p' "$TARGET" | grep -qE '(^|[[:space:]])diff[[:space:]]'; then
+    bad "53.8 regen 打印了 diff"
+else
+    ok "53.8 regen 只报 md5/备份，不打印 diff"
+fi
+
+grep -q 'regen) regen_config' "$TARGET" \
+    && ok "53.9 入口支持 regen 子命令" \
+    || bad "53.9 入口缺 regen 子命令"
+
+if grep -q '不能回退到重装：会轮换密钥' "$TARGET"; then
+    bad "53.10 旧矛盾文案仍在"
+else
+    ok "53.10 旧矛盾文案已删除"
+fi
+
+grep -q '^reinstall_with_latest()' "$TARGET" \
+    && ok "53.11 兼容入口 reinstall_with_latest 保留" \
+    || bad "53.11 兼容入口被删（回归按函数名定位）"
+
+grep -q '^_simbo_run_disk()' "$TARGET" \
+    && ok "53.12 _simbo_run_disk 已定义" \
+    || bad "53.12 _simbo_run_disk 缺失"
+
+_menu_body=$(sed -n '/^menu_script_upgrade()/,/^}/p' "$TARGET")
+if grep -q '_simbo_run_disk regen' <<<"$_menu_body" \
+   && grep -q '_simbo_run_disk install' <<<"$_menu_body"; then
+    ok "53.13 子项 2/3 走磁盘新进程"
+else
+    bad "53.13 子项 2/3 仍在当前进程执行"
+fi
+
 # ---------- 汇总 ----------
 printf '\n\033[1m================ 测试汇总 ================\033[0m\n'
 printf '通过: \033[32m%d\033[0m   失败: \033[31m%d\033[0m   总计: %d\n' "$PASS" "$FAIL" "$((PASS+FAIL))"

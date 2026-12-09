@@ -175,6 +175,10 @@ grep -q "^${BBR_MARK}" "$BBR_CONF" || return 0   # 不是自己的，不动
 
 测试这类路径请在没有 sing-box 的机器上做（`/usr/local/share/simple-box` 不存在时走的就是「有新版本」分支），或者先备份 `env.conf`。
 
+**「升级脚本」和「换脚本」是两件事，不要用菜单 5 完成后者。** 菜单 5 即便脚本无变化也仍是重装入口（回答 `y` 就重走安装向导，重走协议集合、端口、证书、站点翻转）；活节点只换脚本时覆盖 `/usr/local/share/simple-box/simple-box.sh` 与持久副本，再 `load_env; sync_env_locals; render_and_reload` 即可。
+
+验收标准是**四份产物逐字节不变**（`config.json` + 订阅三件套的 md5），不是「服务 active」：重渲染把订阅 `server` 改回默认 IP、或把站点/翻转状态改掉时，服务、端口、订阅端点全都正常，只有客户端连错。升级后还要回读机器的安装期定制项——连接地址（`CONNECT_HOST`）、端口、协议集合、站点文件是否仍在 `sites/`——这些不落库，只由 env 与 `sites/` 现场推导，改回默认值时没有任何告警。
+
 ## 十三、一个 acme 实例只能存一个 zone 的 token
 
 `acme.sh` 把 Cloudflare 凭证存成 `SAVED_CF_Token`，而它是 **每个 home 一份**，不是每个域名一份：`_saveaccountconf_mutable` 写的是 `$ACCOUNT_CONF_PATH`。

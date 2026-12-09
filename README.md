@@ -114,6 +114,35 @@ simbo
 ====================================================
 ```
 
+#### 菜单 5 "脚本升级" = 拉最新脚本 + 重装向导
+
+它不是"只替换脚本文件"。拉取最新脚本后：
+
+* 与本地相同 → 二次确认（默认不动手，回答 `N` 直接返回）
+* 有新版本 → 替换脚本，并**继续进入安装向导**（重装）
+
+重装默认沿用现有凭据，但仍会重走协议集合、端口、证书、站点翻转这些安装期步骤。只想换脚本、不动配置时**不要走菜单 5**，用下面这条手工路径：
+
+```bash
+# 1) 取最新脚本（任意方式，保证文件完整、`bash -n` 通过）
+# 2) 覆盖安装副本与持久副本（持久副本路径按机器实际情况，常见 /root/simple-box.sh）
+install -m 755 simple-box.sh /usr/local/share/simple-box/simple-box.sh
+install -m 755 simple-box.sh /root/simple-box.sh
+# 3) 重新渲染并重载
+sudo bash -c 'source /usr/local/share/simple-box/simple-box.sh; load_env; sync_env_locals; render_and_reload'
+```
+
+验收标准是**产物逐字节不变**，不是"服务起来了"：
+
+```bash
+sudo md5sum /etc/sing-box/config.json \
+  /etc/sing-box/web/<token>/provider.yaml \
+  /etc/sing-box/web/<token>/links.txt \
+  /etc/sing-box/web/<token>/config.yaml
+```
+
+升级前后四份 md5 应完全一致；服务 `active`、订阅端点 200 再确认一次。任何一份变了，先 `diff` 清楚是哪类差异（订阅 `server` 被改回默认 IP 是最常见的一种），再决定是否接受。
+
 #### 协议集合：安装期决定，运行期没有开关
 
 安装向导第一问就是「装哪些协议」：

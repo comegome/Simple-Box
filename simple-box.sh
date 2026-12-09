@@ -1451,9 +1451,10 @@ menu_script_upgrade() {
     echo -e " 0. 返回"
     echo -e "${GRAY}----------------------------------------------------${PLAIN}"
     read -r -p "请输入选项 [0-3]: " opt || opt="0"
+    local _ran=0
     case "$opt" in
-        1) update_script_only || true ;;
-        2) _simbo_run_disk regen || true ;;
+        1) update_script_only || true; _ran=1 ;;
+        2) _simbo_run_disk regen || true; _ran=1 ;;
         3)
             local yn=""
             ask "完整重装会重走协议集合/端口/证书/站点翻转，默认沿用凭据。继续？(y/N): " yn
@@ -1462,10 +1463,16 @@ menu_script_upgrade() {
             else
                 echo -e "${GRAY}已取消。${PLAIN}"
             fi
+            _ran=1
             ;;
         0|"") return 0 ;;
         *) echo -e "${YELLOW}无效选项${PLAIN}" ;;
     esac
+    # 主菜单下一轮会 clear，比对结果和备份路径必须停住给用户看。
+    # 只在交互终端暂停：非 TTY（管道执行、simbo regen）不阻塞、不吃后续输入。
+    if [[ $_ran -eq 1 && -t 0 ]]; then
+        read -r -p "按回车键返回..." _ || true
+    fi
 }
 
 # 只换脚本：按不可变 SHA 拉取 → 备份旧脚本 → 覆盖 → 询问是否用新进程重渲染
@@ -1503,6 +1510,8 @@ update_script_only() {
         cp -f "$target" "$backup" 2>/dev/null || true
         chmod 755 "$backup" 2>/dev/null || true
     fi
+    # 脚本备份也只留最近 5 份，避免升级多次后堆满目录
+    ls -1dt "${target}".bak.* 2>/dev/null | tail -n +6 | xargs -r rm -f
     if ! install -m 755 "$latest" "$target" 2>/dev/null && ! cp -f "$latest" "$target"; then
         rm -f "$latest"
         echo -e "${RED}脚本更新失败（磁盘只读？），已中止，没有动任何配置。${PLAIN}"
@@ -1537,7 +1546,7 @@ regen_config() {
     load_env || { echo -e "${RED}读取 ${ENV_FILE} 失败。${PLAIN}"; return 1; }
     sync_env_locals
 
-    local backup_dir="/etc/sing-box/backup/regen-$(date +%Y%m%d-%H%M%S)"
+    local backup_dir="${CONF_DIR}/backup/regen-$(date +%Y%m%d-%H%M%S)"
     mkdir -p "$backup_dir" || { echo -e "${RED}无法创建备份目录 ${backup_dir}${PLAIN}"; return 1; }
     chmod 700 "$backup_dir" 2>/dev/null || true
 
@@ -1593,7 +1602,7 @@ regen_config() {
     echo -e "${GRAY}备份: ${backup_dir}（700，含凭据，勿外传）${PLAIN}"
 
     # 只保留最近 5 份 regen 备份
-    ls -1dt /etc/sing-box/backup/regen-* 2>/dev/null | tail -n +6 | while read -r old; do
+    ls -1dt "${CONF_DIR}/backup"/regen-* 2>/dev/null | tail -n +6 | while read -r old; do
         rm -rf "$old"
     done
     return 0

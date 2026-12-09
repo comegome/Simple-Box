@@ -3260,6 +3260,68 @@ else
     bad "53.13 子项 2/3 仍在当前进程执行"
 fi
 
+# 53.14–53.19 行为：沙箱跑真实 regen_config（只桩掉服务重载）
+_g53=$(mktemp -d)
+_src53=$(dirname "$TARGET")
+cp "$_src53/tests/golden/env.conf" "$_g53/env.conf" 2>/dev/null || cp tests/golden/env.conf "$_g53/env.conf"
+cp "$_src53/tests/golden/template.yaml" "$_g53/template.yaml" 2>/dev/null || cp tests/golden/template.yaml "$_g53/template.yaml"
+mkdir -p "$_g53/web/goldtoken" "$_g53/backup" "$_g53/cert"
+printf '{"fake":1}\n' > "$_g53/config.json"
+printf 'x: 1\n' > "$_g53/web/goldtoken/config.yaml"
+printf 'y: 1\n' > "$_g53/web/goldtoken/provider.yaml"
+printf 'z\n' > "$_g53/web/goldtoken/links.txt"
+chmod 600 "$_g53/config.json" "$_g53/web/goldtoken/"* 2>/dev/null
+# 预建 6 份旧备份，验证清理上限
+for _i in 1 2 3 4 5 6; do mkdir -p "$_g53/backup/regen-2020010100000$_i"; done
+
+_save_rr53=$(declare -f render_and_reload)
+render_and_reload() { return 0; }
+ENV_LOADED=""
+CONF_DIR="$_g53"; CONF_FILE="$_g53/config.json"; WEB_DIR="$_g53/web"
+ENV_FILE="$_g53/env.conf"; TEMPLATE_FILE="$_g53/template.yaml"; CERT_DIR="$_g53/cert"
+_out53=$(regen_config 2>&1)
+_rc53=$?
+eval "$_save_rr53"
+
+if [[ $_rc53 -eq 0 ]]; then
+    ok "53.14 regen_config 沙箱执行成功"
+else
+    bad "53.14 regen_config 沙箱执行失败" "$_out53"
+fi
+
+_bd53=$(ls -1dt "$_g53/backup"/regen-* 2>/dev/null | grep -v '20200101' | head -1)
+if [[ -n "$_bd53" && "$(stat -c %a "$_bd53")" == "700" ]]; then
+    ok "53.15 备份目录权限 700"
+else
+    bad "53.15 备份目录缺失或权限不对" "$_bd53 $(stat -c %a "$_bd53" 2>/dev/null)"
+fi
+
+if [[ -n "$_bd53" && "$(stat -c %a "$_bd53/config.json")" == "600" ]]; then
+    ok "53.16 备份文件权限 600"
+else
+    bad "53.16 备份文件权限不对" "$(stat -c %a "$_bd53/config.json" 2>/dev/null)"
+fi
+
+if grep -q 'config.json  已变' <<<"$_out53"; then
+    ok "53.17 检出产物变化"
+else
+    bad "53.17 未检出产物变化" "$_out53"
+fi
+
+_cnt53=$(ls -1d "$_g53/backup"/regen-* 2>/dev/null | wc -l)
+if [[ $_cnt53 -le 5 ]]; then
+    ok "53.18 regen 备份只留 5 份"
+else
+    bad "53.18 regen 备份未清理" "$_cnt53"
+fi
+
+if grep -qE 'PRIVKEY_GOLD|hy2pass|11111111-1111' <<<"$_out53"; then
+    bad "53.19 regen 输出泄漏凭据"
+else
+    ok "53.19 regen 输出不含凭据"
+fi
+rm -rf "$_g53"
+
 # ---------- 汇总 ----------
 printf '\n\033[1m================ 测试汇总 ================\033[0m\n'
 printf '通过: \033[32m%d\033[0m   失败: \033[31m%d\033[0m   总计: %d\n' "$PASS" "$FAIL" "$((PASS+FAIL))"

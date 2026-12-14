@@ -51,7 +51,7 @@ source "$TARGET" 2>/dev/null
 RC=$?
 if [[ $RC -eq 0 ]]; then ok "source 成功（入口守卫已跳过）"; else bad "source 失败 rc=$RC"; fi
 
-for fn in trim_string validate_port validate_domain ver_ge \
+for fn in trim_string validate_port validate_domain is_ipv4 valid_host_or_ip classify_domain_input ver_ge \
           cert_covers_domain harden_private_key issue_cert_bundle issue_self_signed_cert \
           fetch_latest_script reinstall_with_latest write_singbox_config \
           verify_cloudflare_token prompt_cf_token; do
@@ -2273,6 +2273,36 @@ if [[ "$_asis" -eq "$_inissue" && "$_asis" -gt 0 ]]; then
     ok "38.5 CERT_MODE 只在 issue_cert_bundle 内被赋值（write-once）"
 else
     bad "38.5 有运行期代码改证书模式" "全部=${_asis} 安装内=${_inissue}"
+fi
+
+# 38.6–38.11 域名输入分类：实际 IPv4 只有等于本机公网 IP 才进入自签
+for _ip38 in "203.0.113.11" "0.0.0.0" "255.255.255.255"; do
+    is_ipv4 "$_ip38" && ok "38.6 is_ipv4 接受 $_ip38" || bad "38.6 is_ipv4 误拒 $_ip38"
+done
+for _bad38 in "999.1.1.1" "203.0.113" "203.0.113.11.1"; do
+    is_ipv4 "$_bad38" && bad "38.7 is_ipv4 误收 $_bad38" || ok "38.7 is_ipv4 拒绝 $_bad38"
+done
+
+if [[ "$(classify_domain_input "203.0.113.11" "203.0.113.11")" == "selfsigned" ]]; then
+    ok "38.8 本机公网 IP 输入进入 IP 自签"
+else
+    bad "38.8 本机公网 IP 未被识别为自签"
+fi
+if [[ "$(classify_domain_input "198.51.100.7" "203.0.113.11")" == "ip-mismatch" ]]; then
+    ok "38.9 非本机 IP 被拒绝并提示不匹配"
+else
+    bad "38.9 非本机 IP 未被拒绝"
+fi
+if [[ "$(classify_domain_input "ip" "203.0.113.11")" == "selfsigned" \
+   && "$(classify_domain_input "fn.example.com" "203.0.113.11")" == "domain" ]]; then
+    ok "38.10 字母 ip 与域名仍按原语义分类"
+else
+    bad "38.10 字母 ip 或域名分类回归"
+fi
+if grep -Fq 'classify_domain_input "$hy_domain" "$server_ip"' "$TARGET"; then
+    ok "38.11 安装向导使用统一分类函数"
+else
+    bad "38.11 安装向导未接分类函数"
 fi
 
 # ---------- 39. 重装默认沿用凭据 ----------

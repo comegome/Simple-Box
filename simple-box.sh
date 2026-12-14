@@ -158,14 +158,23 @@ validate_port() {
     (( p >= 1 && p <= 65535 ))
 }
 
+# IPv4 严格校验：拒绝越界八位组（999.1.1.1）。
+is_ipv4() {
+    local v="${1:-}" o
+    [[ "$v" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    local -a _parts; IFS=. read -r -a _parts <<< "$v"
+    for o in "${_parts[@]}"; do (( 10#$o <= 255 )) || return 1; done
+    return 0
+}
+
 # 主机名或 IPv4 的严格校验：拒绝空标签（a..b）与越界八位组（999.1.1.1）。
 # 只用作防注入白名单；单标签主机名（node1）也接受，落点常见。
 valid_host_or_ip() {
-    local v="${1:-}" o
+    local v="${1:-}"
+    # IPv4 形状只按 IPv4 校验：否则 999.999.999.999 会被下面的主机名正则误收。
     if [[ "$v" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-        local -a _parts; IFS=. read -r -a _parts <<< "$v"
-        for o in "${_parts[@]}"; do (( 10#$o <= 255 )) || return 1; done
-        return 0
+        is_ipv4 "$v"
+        return
     fi
     [[ "$v" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]]
 }
@@ -173,6 +182,24 @@ valid_host_or_ip() {
 validate_domain() {
     local d="${1:-}"
     [[ "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}$ ]]
+}
+
+# 域名/证书模式输入分类：domain | selfsigned | ip-mismatch
+# 字母 ip 是历史触发词；本机公网 IPv4 也按自签处理，签错地址的其它 IP 明确拒绝。
+classify_domain_input() {
+    local input="${1:-}" server_ip="${2:-}"
+    case "${input,,}" in
+        ip|self|selfsigned) printf 'selfsigned'; return 0 ;;
+    esac
+    if is_ipv4 "$input"; then
+        if [[ "$input" == "$server_ip" ]]; then
+            printf 'selfsigned'
+        else
+            printf 'ip-mismatch'
+        fi
+        return 0
+    fi
+    printf 'domain'
 }
 
 # 校验域名是否已解析到本机公网 IP（软提示，不强行阻断）
@@ -327,7 +354,7 @@ prompt_cf_token() {
         ask "请输入 Cloudflare API Token: " token
         token=$(trim_string "$token")
         if [[ -z "$token" ]]; then
-            echo -e "${YELLOW}未输入 Token，域名证书无法签发；要用 IP 自签请在向导里填 ip。${PLAIN}"
+            echo -e "${YELLOW}未输入 Token，域名证书无法签发；要用 IP 自签请在向导里输入字母 ip 或本机公网 IP。${PLAIN}"
             return 1
         fi
         if verify_cloudflare_token "$token"; then
@@ -337,7 +364,7 @@ prompt_cf_token() {
         local retry=""
         ask "是否重新输入 Token？Y/n (回车重试，输入 n 中止域名证书签发): " retry
         if [[ "${retry,,}" == "n" ]]; then
-            echo -e "${YELLOW}已中止域名证书签发（要改用 IP 自签，请在向导里填 ip 后重跑安装）。${PLAIN}"
+            echo -e "${YELLOW}已中止域名证书签发（要改用 IP 自签，请在向导里输入字母 ip 或本机公网 IP 后重跑安装）。${PLAIN}"
             return 1
         fi
     done
@@ -769,7 +796,7 @@ issue_cert_bundle() {
             return 0
         fi
         echo -e "${RED}本地无覆盖 ${domain} 的有效证书，且未提供 CF Token，已中止（未改动任何证书）。${PLAIN}"
-        echo -e "${YELLOW}  提供 Token 后重试；或输入 ip 改用 IP 自签。${PLAIN}"
+        echo -e "${YELLOW}  提供 Token 后重试；或输入字母 ip / 本机公网 IP 改用 IP 自签。${PLAIN}"
         return 1
     fi
 
@@ -825,7 +852,7 @@ issue_cert_bundle() {
             # 证书没就绪就中止：降级成 IP 自签会让「域名客户端」全部 x509 失败，
             # 而安装日志还会说节点可用。宁可失败得响一点。
             echo -e "${RED}✗ ${domain} 的证书未就绪，安装中止（未改动任何证书）。${PLAIN}"
-            echo -e "${YELLOW}  检查 Token 权限 / 域名拼写 / CF 网络后重试；要 IP 自签请在安装向导里输入 ip。${PLAIN}"
+            echo -e "${YELLOW}  检查 Token 权限 / 域名拼写 / CF 网络后重试；要 IP 自签请在安装向导里输入字母 ip 或本机公网 IP。${PLAIN}"
             return 1
         fi
         CERT_MODE="domain"
@@ -2435,6 +2462,7 @@ install_node() {
     echo -e "\n${GRAY}──────── ${BOLD}[2/3] 域名与证书${PLAIN}"
 
     local hy_domain=""
+    local _domain_mode=""
 
     # 1. 优先检测本地已存在的域名配置
     if [[ -n "$old_domain" ]]; then
@@ -2453,21 +2481,29 @@ install_node() {
     # 2. 若无已配置域名，或用户输入 n 放弃沿用，则提示输入
     if [[ -z "$hy_domain" ]]; then
         echo -e "${GRAY}域名需在 Cloudflare 指向 ${server_ip}（仅限 DNS，小黄云会断 UDP）${PLAIN}"
-        echo -e "${GRAY}证书模式在安装时确定：填域名 = Let's Encrypt 证书；输入 ip = IP 自签（之后要换只能重跑安装）${PLAIN}"
+        echo -e "${GRAY}证书模式在安装时确定：填域名 = Let's Encrypt 证书；输入字母 ip 或本机公网 IP = IP 自签（之后要换只能重跑安装）${PLAIN}"
         if (( ${#local_sites[@]} )); then
             echo -e "${GRAY}本机站点 ${local_sites[0]} 可复用现成证书（推荐）${PLAIN}"
         fi
 
         while true; do
-            ask "请输入域名（用 IP 自签请输入 ip）: " hy_domain
+            ask "请输入域名（IP 自签请输入字母 ip 或本机公网 IP）: " hy_domain
             if [[ "${ASK_EOF:-0}" == "1" ]]; then
                 echo -e "${RED}输入结束，安装中止。${PLAIN}"; return 1
             fi
             hy_domain=$(trim_string "$hy_domain")
 
             case "${hy_domain,,}" in
-                "") echo -e "${RED}必须填域名；确实要用 IP 自签请输入 ip（自签只适用于 IP 直连，不推荐）${PLAIN}"; continue ;;
-                ip|self|selfsigned) hy_domain=""; break ;;
+                "") echo -e "${RED}必须填域名；确实要用 IP 自签请输入字母 ip 或本机公网 IP（自签只适用于 IP 直连，不推荐）${PLAIN}"; continue ;;
+            esac
+
+            _domain_mode=$(classify_domain_input "$hy_domain" "$server_ip")
+            case "$_domain_mode" in
+                selfsigned) hy_domain=""; break ;;
+                ip-mismatch)
+                    echo -e "${RED}IP 地址 ${hy_domain} 不是本机公网 IP (${server_ip})；IP 自签只能用本机公网 IP，或输入字母 ip。${PLAIN}"
+                    continue
+                    ;;
             esac
 
             if ! validate_domain "$hy_domain"; then
@@ -2475,7 +2511,7 @@ install_node() {
                 continue
             fi
             if ! check_domain_ip_binding "$hy_domain" "$server_ip"; then
-                echo -e "${YELLOW}请重新输入域名（或输入 ip 使用 IP 自签）。${PLAIN}"
+                echo -e "${YELLOW}请重新输入域名（或输入字母 ip / 本机公网 IP 使用 IP 自签）。${PLAIN}"
                 continue
             fi
             break
@@ -2507,7 +2543,7 @@ install_node() {
                 cf_token="$PROMPTED_CF_TOKEN"
             else
                 echo -e "${RED}未提供 CF Token，无法为 ${hy_domain} 签发证书，安装中止。${PLAIN}"
-                echo -e "${YELLOW}  重跑安装并填 Token；或输入 ip 改用 IP 自签。${PLAIN}"
+                echo -e "${YELLOW}  重跑安装并填 Token；或输入字母 ip / 本机公网 IP 改用 IP 自签。${PLAIN}"
                 return 1
             fi
         fi

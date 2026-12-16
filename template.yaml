@@ -99,7 +99,7 @@ dns:
   nameserver-policy:
 
     # Tailscale MagicDNS：公网 DNS 查不到 *.ts.net，必须交给 tailnet 内的解析器
-    "+.ts.net": "100.74.205.114"
+    "+.ts.net": "100.80.80.80"
 
     "geosite:category-ads-all": "rcode://name_error"
     "geosite:private": "system"

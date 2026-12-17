@@ -248,9 +248,9 @@ sudo md5sum /etc/sing-box/config.json \
        └─Reality/Hysteria2(443/8443, user exit2)─exit2-out─► 落地 B ──► 目标站
 ```
 
-* 直连节点：`FN-VLESS-Reality`、`FN-Hysteria2`
-* 出口 A：`FN-VLESS-Reality-ISIF`、`FN-Hysteria2-ISIF`
-* 出口 B：`FN-VLESS-Reality-SL`、`FN-Hysteria2-SL`
+* 直连节点：`FN-TCP`、`FN-UDP`
+* 出口 A：`FN-TCP-ISIF`、`FN-UDP-ISIF`
+* 出口 B：`FN-TCP-SL`、`FN-UDP-SL`
 * 后缀只是标签，可在菜单里改成 `JP`、`US`、`SG2` 等
 * 面板里的出站行按出口逐行显示**解析后的落地 IP**（每次刷新实时解析，不缓存），连接本身仍用域名——落地机换 IP 时只要改 DNS 就自动跟随
 
@@ -297,8 +297,8 @@ sudo md5sum /etc/sing-box/config.json \
 
 ```
 # 客户端里每条落地都有 Reality + Hy2 两条，出口 IP 应分别对应各自落地
-FN-VLESS-Reality-ISIF / FN-Hysteria2-ISIF = 落地 A 的出口 IP
-FN-VLESS-Reality-SL   / FN-Hysteria2-SL   = 落地 B 的出口 IP
+FN-TCP-ISIF / FN-UDP-ISIF = 落地 A 的出口 IP
+FN-TCP-SL   / FN-UDP-SL   = 落地 B 的出口 IP
 ```
 
 1. `3. 出站管理` → `1. 查看出站详情`，核对每个出口的落点、标签，以及它对应的 `user exit<n>`；

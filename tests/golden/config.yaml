@@ -198,7 +198,7 @@ rules:
 
 # ==================== Simple-Box 动态生成节点 ====================
 proxies:
-  - name: "GOLD-VLESS-Reality"
+  - name: "GOLD-TCP"
     type: vless
     server: gold.example.net
     port: 443
@@ -213,7 +213,7 @@ proxies:
       short-id: ab12cd34
     client-fingerprint: chrome
 
-  - name: "GOLD-Hysteria2"
+  - name: "GOLD-UDP"
     type: hysteria2
     server: gold.example.net
     port: 8443
@@ -221,7 +221,7 @@ proxies:
     sni: gold.example.net
     skip-cert-verify: false
 
-  - name: "GOLD-VLESS-Reality-ISIF"
+  - name: "GOLD-TCP-ISIF"
     type: vless
     server: gold.example.net
     port: 443
@@ -236,7 +236,7 @@ proxies:
       short-id: ab12cd34
     client-fingerprint: chrome
 
-  - name: "GOLD-Hysteria2-ISIF"
+  - name: "GOLD-UDP-ISIF"
     type: hysteria2
     server: gold.example.net
     port: 8443
@@ -244,7 +244,7 @@ proxies:
     sni: gold.example.net
     skip-cert-verify: false
 
-  - name: "GOLD-VLESS-Reality-SL"
+  - name: "GOLD-TCP-SL"
     type: vless
     server: gold.example.net
     port: 443
@@ -259,7 +259,7 @@ proxies:
       short-id: ab12cd34
     client-fingerprint: chrome
 
-  - name: "GOLD-Hysteria2-SL"
+  - name: "GOLD-UDP-SL"
     type: hysteria2
     server: gold.example.net
     port: 8443
@@ -271,10 +271,10 @@ proxy-groups:
   - name: "📌节点选择"
     type: select
     proxies:
-      - "GOLD-VLESS-Reality"
-      - "GOLD-VLESS-Reality-ISIF"
-      - "GOLD-VLESS-Reality-SL"
-      - "GOLD-Hysteria2"
-      - "GOLD-Hysteria2-ISIF"
-      - "GOLD-Hysteria2-SL"
+      - "GOLD-TCP"
+      - "GOLD-TCP-ISIF"
+      - "GOLD-TCP-SL"
+      - "GOLD-UDP"
+      - "GOLD-UDP-ISIF"
+      - "GOLD-UDP-SL"
       - "DIRECT"

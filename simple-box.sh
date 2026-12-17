@@ -1319,7 +1319,7 @@ proto_set_canon() {
 
 proto_tag()   { case "$1" in reality) echo "vless-reality-in" ;; hy2) echo "hy2-in" ;; esac; }
 proto_human() { case "$1" in reality) echo "Reality" ;; hy2) echo "Hysteria2" ;; esac; }
-proto_label() { case "$1" in reality) echo "VLESS-Reality" ;; hy2) echo "Hysteria2" ;; esac; }
+proto_label() { case "$1" in reality) echo "TCP" ;; hy2) echo "UDP" ;; esac; }
 
 # 取某协议在「直连 / 出口」两种形态下实际监听的端口；该形态未启用则输出空。
 # 第三个参数是槽位编号（缺省 1，字段名与历史一致）。
@@ -1664,7 +1664,7 @@ import re
 import sys
 
 FIELDS = ("TYPE", "SERVER", "PORT", "PASS", "SNI", "SKIP_CERT", "LABEL", "VL_UUID", "HY_PW")
-PROTO_LABEL = {"reality": "VLESS-Reality", "hy2": "Hysteria2"}
+PROTO_LABEL = {"reality": "TCP", "hy2": "UDP"}
 DEFAULT_CERT_DIR = "/etc/sing-box/cert"
 
 
@@ -2095,7 +2095,7 @@ write_env_config() {
     # 连接地址只有一处来源：没显式给就退回 server_ip，避免各调用点各写一遍
     local connect_host="${connect_host:-${server_ip:-}}"
     # 关键字段必须非空：这些值由调用方在函数内用 local 搬运，漏搬一行就会静默
-    # 写入空串（曾导致 NODE_PREFIX="" 让节点名变成 "-VLESS-Reality"）。
+    # 写入空串（曾导致 NODE_PREFIX="" 让节点名变成 "-TCP"）。
     # 这里显式拦住，宁可报错也不写坏配置。
     local missing_keys="" v
     for v in node_prefix connect_host server_ip vl_port vl_sni user_uuid vl_privkey vl_pubkey \
@@ -3521,7 +3521,7 @@ ${GRAY}================= Clash 订阅地址配置 =================${PLAIN}"
                 ;;
             2)
                 echo -e "\n${YELLOW}=== 重置节点名称前缀 ===${PLAIN}"
-                echo -e "${CYAN}前缀用于节点显示名，如 HK-VLESS-Reality、US-Hysteria2。${PLAIN}"
+                echo -e "${CYAN}前缀用于节点显示名，如 HK-TCP、US-UDP。${PLAIN}"
                 echo -e "${CYAN}会过滤引号、逗号、井号、冒号与反斜杠，避免破坏 YAML 与分享链接。${PLAIN}"
                 local new_prefix=""
                 while true; do

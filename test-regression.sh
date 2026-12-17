@@ -1045,9 +1045,9 @@ hy_ports_display="8443"; server_ip="203.0.113.11"; vl_sni="gh.example.com"
 WEB_DIR="$SB17/web"; mkdir -p "$WEB_DIR/tok17"
 generate_full_client_config "fn.example.com" tok17 FN 203.0.113.11 443 \
   11111111-1111-1111-1111-111111111111 gh.example.com PBK17 ab12cd34 8443 8443 hypass17
-grep -q 'FN-VLESS-Reality-SG' "$WEB_DIR/tok17/config.yaml" && grep -q 'FN-Hysteria2-SG' "$WEB_DIR/tok17/config.yaml" \
+grep -q 'FN-TCP-SG' "$WEB_DIR/tok17/config.yaml" && grep -q 'FN-UDP-SG' "$WEB_DIR/tok17/config.yaml" \
     && ok "17.4 订阅 config.yaml 含两条链式节点" || bad "17.4 订阅缺少链式节点"
-_sg_blk=$(awk '/name: "FN-VLESS-Reality-SG"/{f=1} f{print} f&&/password:|short-id:/{exit}' "$WEB_DIR/tok17/provider.yaml")
+_sg_blk=$(awk '/name: "FN-TCP-SG"/{f=1} f{print} f&&/password:|short-id:/{exit}' "$WEB_DIR/tok17/provider.yaml")
 if grep -q 'port: 443' <<<"$_sg_blk" && ! grep -q '11111111-1111-1111-1111-111111111111' <<<"$_sg_blk"; then
     ok "17.5 槽位节点用主端口 443 + 自己的 uuid"
 else
@@ -1055,7 +1055,7 @@ else
 fi
 _nlinks=$(grep -c '://' "$WEB_DIR/tok17/links.txt")
 [[ "$_nlinks" -eq 4 ]] && ok "17.6 links.txt 共 4 条链接" || bad "17.6 链接条数异常" "$_nlinks"
-grep -A1 -- '- "FN-VLESS-Reality-SG"' "$WEB_DIR/tok17/config.yaml" | grep -q 'DIRECT\|FN-' \
+grep -A1 -- '- "FN-TCP-SG"' "$WEB_DIR/tok17/config.yaml" | grep -q 'DIRECT\|FN-' \
     && ok "17.7 链式节点已加入策略组" || bad "17.7 策略组未包含链式节点"
 
 
@@ -1067,7 +1067,7 @@ _blank_between=$(awk '/^  - name:/{c++} END{print c-1}' "$WEB_DIR/tok17/provider
     || bad "17.16 空行规整异常" "块内 $_blank_inside / 块间应有 $_blank_between"
 
 # 17.11 出口 Hy2 节点不得继承端口跳跃（否则客户端会跳到主入口端口，落地变成入口机）
-awk '/FN-Hysteria2-SG/,/FN-VLESS|^EOF|^$/' "$WEB_DIR/tok17/provider.yaml" | grep -q 'ports:' \
+awk '/FN-UDP-SG/,/FN-TCP|^EOF|^$/' "$WEB_DIR/tok17/provider.yaml" | grep -q 'ports:' \
     && bad "17.11 -SG 节点带了端口跳跃" || ok "17.11 -SG 节点不含 ports（避免跳到主入口）"
 
 # 17.12 旧版分协议字段（EXIT_VL_*）已彻底移除
@@ -1155,7 +1155,7 @@ group "18. 出口导入 / 自检"
 SB18="$TMPD/m18"; mkdir -p "$SB18/www"
 cat > "$SB18/www/provider.yaml" <<'EOF'
 proxies:
-  - name: "ISIF-VLESS-Reality"
+  - name: "ISIF-TCP"
     type: vless
     server: 198.51.100.20
     port: 443
@@ -1165,7 +1165,7 @@ proxies:
       public-key: PBKISIF
       short-id: 0a1b2c3d
     client-fingerprint: chrome
-  - name: "ISIF-Hysteria2"
+  - name: "ISIF-UDP"
     type: hysteria2
     server: isif.example.com
     port: 8443
@@ -1876,13 +1876,13 @@ fi
     "11111111-1111-1111-1111-111111111111" gh.example.com PBK ab12cd34 8443 8443 hp
 )
 _ok31=1
-for _nm in "SB-Hysteria2-ISIF" "SB-Hysteria2-SL"; do
+for _nm in "SB-UDP-ISIF" "SB-UDP-SL"; do
     grep -q "name: \"$_nm\"" "$SB31/web2/tok32/provider.yaml" || _ok31=0
     grep -q -- "- \"$_nm\"" "$SB31/web2/tok32/config.yaml" || _ok31=0
 done
 [[ "$_ok31" == "1" ]] && ok "31.9 两个出口各生成节点并被策略组引用" \
     || bad "31.9 出口节点/策略组缺失"
-_sl_blk=$(awk '/name: "SB-Hysteria2-SL"/{f=1} f{print} f&&/password:/{exit}' "$SB31/web2/tok32/provider.yaml")
+_sl_blk=$(awk '/name: "SB-UDP-SL"/{f=1} f{print} f&&/password:/{exit}' "$SB31/web2/tok32/provider.yaml")
 if grep -q 'port: 8443' <<<"$_sl_blk"; then
     ok "31.9 槽 2 节点也走主端口 8443（靠密码区分）"
 else
@@ -2772,7 +2772,7 @@ rm -f "$_env46"
   exit_slot_env 2; printf '%s' "$SE_UUID" > "$SB46/u2"
 
 )
-_sl46=$(awk '/name: "SB-VLESS-Reality-SL"/{f=1} f{print} f&&/client-fingerprint:/{exit}' "$SB46/web/tok46/provider.yaml")
+_sl46=$(awk '/name: "SB-TCP-SL"/{f=1} f{print} f&&/client-fingerprint:/{exit}' "$SB46/web/tok46/provider.yaml")
 if grep -q 'port: 443' <<<"$_sl46" && grep -q "$(cat "$SB46/u2")" <<<"$_sl46"; then
     ok "46.6 槽 2 节点：主端口 443 + 该槽 uuid"
 else
@@ -2780,8 +2780,8 @@ else
 fi
 
 # 46.6b 基础节点不得被槽凭据污染（provider.yaml 与 config.yaml 同源两次渲染）
-_base46=$(awk '/name: "SB-VLESS-Reality"/{f=1} f{print} f&&/client-fingerprint:/{exit}' "$SB46/web/tok46/provider.yaml" | grep -oP 'uuid: \K\S+')
-_slot46=$(awk '/name: "SB-VLESS-Reality-SL"/{f=1} f{print} f&&/client-fingerprint:/{exit}' "$SB46/web/tok46/provider.yaml" | grep -oP 'uuid: \K\S+')
+_base46=$(awk '/name: "SB-TCP"/{f=1} f{print} f&&/client-fingerprint:/{exit}' "$SB46/web/tok46/provider.yaml" | grep -oP 'uuid: \K\S+')
+_slot46=$(awk '/name: "SB-TCP-SL"/{f=1} f{print} f&&/client-fingerprint:/{exit}' "$SB46/web/tok46/provider.yaml" | grep -oP 'uuid: \K\S+')
 if [[ -n "$_base46" && -n "$_slot46" && "$_base46" != "$_slot46" && "$_base46" == "11111111-1111-1111-1111-111111111111" ]]; then
     ok "46.6b provider.yaml 基础节点保持基础 uuid（未被槽污染）"
 else
@@ -2801,7 +2801,7 @@ fi
 # 46.9 skip-cert-verify 由安装期常量 CERT_MODE 派生
 _h9d=$( ( source "$TARGET" >/dev/null 2>&1
           CERT_MODE="domain"; source "$TARGET" >/dev/null 2>&1; declare -f proto_proxy >/dev/null; echo ok ) 2>/dev/null )
-_h9s=$(awk '/name: "SB-Hysteria2"/{f=1} f&&/skip-cert-verify/{print $2; exit}' "$SB46/web/tok46/provider.yaml")
+_h9s=$(awk '/name: "SB-UDP"/{f=1} f&&/skip-cert-verify/{print $2; exit}' "$SB46/web/tok46/provider.yaml")
 if [[ "$_h9s" == "true" || "$_h9s" == "false" ]]; then
     ok "46.9 Hy2 节点带 skip-cert-verify（由 CERT_MODE 派生）"
 else

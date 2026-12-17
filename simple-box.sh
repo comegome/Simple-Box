@@ -1729,13 +1729,22 @@ def build_config(env, cert_dir=DEFAULT_CERT_DIR):
         for n, s in env.active_slots():
             if s["HY_PW"]:
                 users.append({"name": f"exit{n}", "password": s["HY_PW"]})
-        inbounds.append({
+        hy_in = {
             "type": "hysteria2", "tag": "hy2-in", "listen": "0.0.0.0",
             "listen_port": int(hy_port), "users": users,
             "tls": {"enabled": True,
                     "certificate_path": f"{cert_dir}/fullchain.cer",
                     "key_path": f"{cert_dir}/private.key"},
-        })
+        }
+        hy_up = (env.get("HY_UP_MBPS") or "").strip()
+        hy_down = (env.get("HY_DOWN_MBPS") or "").strip()
+        if hy_up or hy_down:
+            if not (hy_up.isdigit() and hy_down.isdigit()
+                    and int(hy_up) > 0 and int(hy_down) > 0):
+                raise SystemExit("HY_UP_MBPS/HY_DOWN_MBPS 必须同时为正整数")
+            hy_in["up_mbps"] = int(hy_up)
+            hy_in["down_mbps"] = int(hy_down)
+        inbounds.append(hy_in)
 
     outbounds = [{"type": "direct", "tag": "direct"}]
     rules = []
@@ -1993,7 +2002,8 @@ state_overlay_args() {
     local v n f
     for v in PROTO_SET VL_PORT VL_SNI VL_UUID VL_PRIVKEY VL_PUBKEY VL_SHORTID \
              HY_PORT HY_PASS HY_DOMAIN CONNECT_HOST NODE_PREFIX SERVER_IP CERT_MODE \
-             DIRECT_SUFFIXES SUB_TOKEN EXIT_SLOTS_MAX OUTBOUND_STRATEGY; do
+             DIRECT_SUFFIXES SUB_TOKEN EXIT_SLOTS_MAX OUTBOUND_STRATEGY \
+             HY_UP_MBPS HY_DOWN_MBPS; do
         [[ -n "${!v+x}" ]] && printf '%s=%s\n' "$v" "${!v:-}"
     done
     for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
@@ -2144,6 +2154,23 @@ write_env_config() {
             ;;
     esac
     OUTBOUND_STRATEGY="$outbound_strategy"
+    # Hy2 入站带宽（Brutal）：两个字段同时声明才启用；空值不产生字段。
+    # 重写 env.conf 时同样保留旧值；显式空串用于清空（回到 BBR）。
+    local hy_up_mbps="${HY_UP_MBPS:-}" hy_down_mbps="${HY_DOWN_MBPS:-}"
+    if [[ -z "${HY_UP_MBPS+x}" && -f "$ENV_FILE" ]]; then
+        hy_up_mbps=$(grep -oP '^HY_UP_MBPS="\K[^"]*' "$ENV_FILE" 2>/dev/null || true)
+    fi
+    if [[ -z "${HY_DOWN_MBPS+x}" && -f "$ENV_FILE" ]]; then
+        hy_down_mbps=$(grep -oP '^HY_DOWN_MBPS="\K[^"]*' "$ENV_FILE" 2>/dev/null || true)
+    fi
+    if [[ -n "$hy_up_mbps" || -n "$hy_down_mbps" ]]; then
+        if [[ ! "$hy_up_mbps" =~ ^[1-9][0-9]*$ || ! "$hy_down_mbps" =~ ^[1-9][0-9]*$ ]]; then
+            echo -e "${RED}内部错误: HY_UP_MBPS/HY_DOWN_MBPS 必须同时为正整数 (${hy_up_mbps}/${hy_down_mbps})，已中止写入 ${ENV_FILE}。${PLAIN}" >&2
+            return 1
+        fi
+    fi
+    HY_UP_MBPS="$hy_up_mbps"
+    HY_DOWN_MBPS="$hy_down_mbps"
     # 所有槽统一写 EXIT<n>_*，由循环统一写出，加槽位只需要改 EXIT_SLOTS_MAX。
     local _env_tmp
     _env_tmp=$(mktemp "${ENV_FILE}.tmp.XXXXXX") || {
@@ -2168,6 +2195,8 @@ HY_PORT="$(_env_dq "${hy_port}")"
 HY_PASS="$(_env_dq "${hy_password}")"
 SUB_PORT="$(_env_dq "${sub_port}")"
 SUB_TOKEN="$(_env_dq "${sub_token}")"
+HY_UP_MBPS="$(_env_dq "${hy_up_mbps}")"
+HY_DOWN_MBPS="$(_env_dq "${hy_down_mbps}")"
 CERT_MODE="$(_env_dq "${CERT_MODE:-selfsigned}")"
 PROTO_SET="$(_env_dq "${PROTO_SET}")"
 DIRECT_SUFFIXES="$(_env_dq "${direct_suffixes}")"

@@ -19,6 +19,8 @@ CONF_FILE="${CONF_DIR}/config.json"
 CERT_DIR="${CONF_DIR}/cert"
 WEB_DIR="${CONF_DIR}/web"
 ENV_FILE="${CONF_DIR}/env.conf"
+# 新装节点固定内核版本；控制台「内核管理 → 检查并更新」不带 pinned_tag，走官方 latest。
+SINGBOX_INSTALL_TAG="v1.14.4"
 
 # 读取 env.conf：同一进程内只读一次；write_env_config 会清空缓存强制重读
 ENV_LOADED=""
@@ -628,35 +630,50 @@ _release_digest() {
 }
 
 # 获取并升级官方 sing-box 内核（带精准版本校验）
+# 第二个参数 pinned_tag 为空时走官方 latest（控制台手动升级）；
+# 传入固定 tag（如 v1.14.4）时只安装该版本（新装节点用）。
 update_singbox_core() {
-    local force_flag="${1:-}"
-    echo -e "检查 sing-box 官方最新版本..."
-
+    local force_flag="${1:-}" pinned_tag="${2:-}"
     local cur_ver="未安装"
     if [[ -f /usr/local/bin/sing-box ]]; then
         cur_ver=$(/usr/local/bin/sing-box version 2>/dev/null | head -n1 | awk '{print $3}')
     fi
 
     local rel_json="" tag=""
-    rel_json=$(curl -sSL --max-time 20 "https://api.github.com/repos/SagerNet/sing-box/releases/latest" 2>/dev/null || true)
-    tag=$(grep -Po '"tag_name": "\K[^"]*' <<<"$rel_json" || true)
-    if [[ -z "$tag" ]]; then
-        if [[ -f /usr/local/bin/sing-box ]]; then
-            echo -e "${YELLOW}获取最新版本失败（GitHub API 不通或被限流），已保留现有版本 (v${cur_ver})。${PLAIN}"
-            return 0
-        else
-            echo -e "${YELLOW}GitHub API 限流，启用内置稳定发布版本 (v1.14.3) 进行安装...${PLAIN}"
-            tag="v1.14.3"
+    if [[ -n "$pinned_tag" ]]; then
+        echo -e "准备安装固定版本 ${CYAN}${pinned_tag}${PLAIN}..."
+        rel_json=$(curl -sSL --max-time 20 "https://api.github.com/repos/SagerNet/sing-box/releases/tags/${pinned_tag}" 2>/dev/null || true)
+        tag="$pinned_tag"
+    else
+        echo -e "检查 sing-box 官方最新版本..."
+        rel_json=$(curl -sSL --max-time 20 "https://api.github.com/repos/SagerNet/sing-box/releases/latest" 2>/dev/null || true)
+        tag=$(grep -Po '"tag_name": "\K[^"]*' <<<"$rel_json" || true)
+        if [[ -z "$tag" ]]; then
+            if [[ -f /usr/local/bin/sing-box ]]; then
+                echo -e "${YELLOW}获取最新版本失败（GitHub API 不通或被限流），已保留现有版本 (v${cur_ver})。${PLAIN}"
+                return 0
+            else
+                echo -e "${YELLOW}GitHub API 限流，启用内置稳定发布版本 (${SINGBOX_INSTALL_TAG}) 进行安装...${PLAIN}"
+                tag="$SINGBOX_INSTALL_TAG"
+            fi
         fi
     fi
     local latest_ver=${tag#v}
     local arch
     arch=$(require_arch) || return 1
 
-    echo -e "本地当前版本: ${CYAN}v${cur_ver}${PLAIN} | 官方最新版本: ${GREEN}${tag}${PLAIN} (${arch})"
+    if [[ -n "$pinned_tag" ]]; then
+        echo -e "本地当前版本: ${CYAN}v${cur_ver}${PLAIN} | 安装固定版本: ${GREEN}${tag}${PLAIN} (${arch})"
+    else
+        echo -e "本地当前版本: ${CYAN}v${cur_ver}${PLAIN} | 官方最新版本: ${GREEN}${tag}${PLAIN} (${arch})"
+    fi
 
     if [[ "$cur_ver" == "$latest_ver" && "$force_flag" != "force" ]]; then
-        echo -e "${GREEN}当前已是官方最新版本，无需重复更新！${PLAIN}"
+        if [[ -n "$pinned_tag" ]]; then
+            echo -e "${GREEN}当前已是固定版本 ${tag}，无需重复更新！${PLAIN}"
+        else
+            echo -e "${GREEN}当前已是官方最新版本，无需重复更新！${PLAIN}"
+        fi
         if [ -t 0 ]; then
             read -r -p "是否强制重新下载覆盖安装？(y/N): " re_install
             [[ "$re_install" != "y" && "$re_install" != "Y" ]] && return 0
@@ -2336,7 +2353,7 @@ install_node() {
     # 每个连接多等 200-300ms，装完再修就白测一轮。
 
     if [[ ! -f /usr/local/bin/sing-box ]]; then
-        update_singbox_core "force" || { echo -e "${RED}内核安装失败，无法继续。${PLAIN}"; return 1; }
+        update_singbox_core "force" "$SINGBOX_INSTALL_TAG" || { echo -e "${RED}内核安装失败，无法继续。${PLAIN}"; return 1; }
     fi
 
     mkdir -p "$CONF_DIR" "$WEB_DIR"
@@ -3190,6 +3207,8 @@ _builtin_digest() {
     case "${1:-}:${2:-}" in
         v1.14.3:amd64) echo "sha256:e2bdf179c15a3652955dc44867e33ca0965c9c9b91b34267dcc5a5d639a5feee" ;;
         v1.14.3:arm64) echo "sha256:29dae24d76bea3bc62d07dd3e60cfc12003de7debbd6b768df9be9c68360174e" ;;
+        v1.14.4:amd64) echo "sha256:699a1b510aa4396b2176d32d1181920399ebf1e267835da6f3b598d0f7c24968" ;;
+        v1.14.4:arm64) echo "sha256:436441f76ee2f7fe21b5b2d426d3cb261a480455a704865789ad533e4273ec26" ;;
         *) return 1 ;;
     esac
 }

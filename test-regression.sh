@@ -2571,6 +2571,13 @@ if [[ "$_d44" =~ ^sha256:[0-9a-f]{64}$ ]]; then
 else
     bad "44.5 兜底哈希缺失" "$_d44"
 fi
+_d44b=$(_builtin_digest v1.14.4 amd64)
+_d44c=$(_builtin_digest v1.14.4 arm64)
+if [[ "$_d44b" =~ ^sha256:[0-9a-f]{64}$ && "$_d44c" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    ok "44.5b 安装固定版本 v1.14.4 amd64/arm64 内置 sha256"
+else
+    bad "44.5b v1.14.4 兜底哈希缺失" "amd64=$_d44b arm64=$_d44c"
+fi
 if _builtin_digest v9.9.9 amd64 >/dev/null 2>&1; then
     bad "44.6 未知版本也返回哈希"
 else

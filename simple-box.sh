@@ -1680,7 +1680,7 @@ import pathlib
 import re
 import sys
 
-FIELDS = ("TYPE", "SERVER", "PORT", "PASS", "SNI", "SKIP_CERT", "LABEL", "VL_UUID", "HY_PW")
+FIELDS = ("TYPE", "SERVER", "PORT", "PASS", "SNI", "SKIP_CERT", "LABEL", "VL_UUID", "HY_PW", "UP_MBPS", "DOWN_MBPS")
 PROTO_LABEL = {"reality": "TCP", "hy2": "UDP"}
 DEFAULT_CERT_DIR = "/etc/sing-box/cert"
 
@@ -1767,13 +1767,22 @@ def build_config(env, cert_dir=DEFAULT_CERT_DIR):
     rules = []
     for n, s in env.active_slots():
         tag = slot_tag(n, "out")
-        outbounds.append({
+        ob = {
             "type": "hysteria2", "tag": tag,
             "server": s["SERVER"], "server_port": int(s["PORT"]),
             "password": s["PASS"],
             "tls": {"enabled": True, "server_name": s["SNI"] or s["SERVER"],
                     "insecure": s["SKIP_CERT"] == "true" or is_ip(s["SNI"] or s["SERVER"])},
-        })
+        }
+        slot_up = (s["UP_MBPS"] or "").strip()
+        slot_down = (s["DOWN_MBPS"] or "").strip()
+        if slot_up or slot_down:
+            if not (slot_up.isdigit() and slot_down.isdigit()
+                    and int(slot_up) > 0 and int(slot_down) > 0):
+                raise SystemExit("EXIT<n>_UP_MBPS/EXIT<n>_DOWN_MBPS 必须同时为正整数")
+            ob["up_mbps"] = int(slot_up)
+            ob["down_mbps"] = int(slot_down)
+        outbounds.append(ob)
         rules.append({"auth_user": [f"exit{n}"], "outbound": tag})
 
     # 出站地址族策略（可选）：只作用于 direct 出站，不影响 exit<n>-out 拨号。
@@ -2024,7 +2033,7 @@ state_overlay_args() {
         [[ -n "${!v+x}" ]] && printf '%s=%s\n' "$v" "${!v:-}"
     done
     for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
-        for f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW; do
+        for f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW UP_MBPS DOWN_MBPS; do
             v="EXIT${n}_${f}"
             [[ -n "${!v+x}" ]] && printf '%s=%s\n' "$v" "${!v:-}"
         done
@@ -2144,6 +2153,14 @@ write_env_config() {
                 return 1
             fi
         done
+        local _up_var="EXIT${_n}_UP_MBPS" _down_var="EXIT${_n}_DOWN_MBPS"
+        local _up="${!_up_var:-}" _down="${!_down_var:-}"
+        if [[ -n "$_up" || -n "$_down" ]]; then
+            if [[ ! "$_up" =~ ^[1-9][0-9]*$ || ! "$_down" =~ ^[1-9][0-9]*$ ]]; then
+                echo -e "${RED}内部错误: ${_up_var}/${_down_var} 必须同时为正整数 (${_up}/${_down})，已中止写入 ${ENV_FILE}。${PLAIN}" >&2
+                return 1
+            fi
+        fi
     done
 
     # 600：env.conf 含 Reality 私钥、Hy2 密码、订阅 Token，不能给其它本地用户读
@@ -2220,7 +2237,7 @@ DIRECT_SUFFIXES="$(_env_dq "${direct_suffixes}")"
 OUTBOUND_STRATEGY="$(_env_dq "${outbound_strategy}")"
 EOF
         for ((_n = 1; _n <= EXIT_SLOTS_MAX; _n++)); do
-            for _f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW; do
+            for _f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW UP_MBPS DOWN_MBPS; do
                 _v="EXIT${_n}_${_f}"
                 printf 'EXIT%d_%s="%s"\n' "$_n" "$_f" "$(_env_dq "${!_v:-}")" >> "$_env_tmp"
             done
@@ -4294,7 +4311,7 @@ exit_delete() {
         return 0
     fi
     exit_slot_set "$n" TYPE "none"
-    for _k in SERVER PORT PASS SNI SKIP_CERT LABEL UUID PW; do
+    for _k in SERVER PORT PASS SNI SKIP_CERT LABEL UUID PW UP_MBPS DOWN_MBPS; do
         exit_slot_set "$n" "$_k" ""
     done
     if apply_exit_reload; then

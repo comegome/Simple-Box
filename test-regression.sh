@@ -1744,8 +1744,8 @@ _s1rule=$(sed -n 3p "$SB31/slot1only" 2>/dev/null || true)
   write_env_config 2>/dev/null || true
 )
 _n31=$(grep -c '^EXIT2_' "$SB31/env2.conf" 2>/dev/null || true)
-if [[ "$_n31" == "9" ]] && grep -q '^EXIT2_VL_UUID=' "$SB31/env2.conf" 2>/dev/null && grep -q '^NODE_PREFIX="SB"' "$SB31/env2.conf" 2>/dev/null; then
-    ok "31.3 env 写回全部 9 个 EXIT2_* 字段（含 VL_UUID/HY_PW）"
+if [[ "$_n31" == "11" ]] && grep -q '^EXIT2_VL_UUID=' "$SB31/env2.conf" 2>/dev/null && grep -q '^NODE_PREFIX="SB"' "$SB31/env2.conf" 2>/dev/null; then
+    ok "31.3 env 写回全部 11 个 EXIT2_* 字段（含 VL_UUID/HY_PW/UP_MBPS/DOWN_MBPS）"
 else
     bad "31.3 env 缺少 EXIT2_* 字段或主字段没写出" "EXIT2=${_n31:-0} 个"
 fi
@@ -1776,7 +1776,7 @@ fi
   write_env_config 2>/dev/null || true
 )
 _n3=$(grep -c '^EXIT3_' "$SB31/env4.conf" 2>/dev/null || true)
-if [[ "$_n3" == "9" ]] && grep -q '^EXIT4_SERVER=""' "$SB31/env4.conf" 2>/dev/null; then
+if [[ "$_n3" == "11" ]] && grep -q '^EXIT4_SERVER=""' "$SB31/env4.conf" 2>/dev/null; then
     ok "31.4b 槽 3 写回 9 个字段、槽 4 以空值占位"
 else
     bad "31.4b 槽 3/4 字段写回异常" "EXIT3 共 ${_n3:-0} 个"
@@ -3467,6 +3467,119 @@ if [[ $? -ne 0 && ! -f "$G54/bad.conf" ]]; then
     ok "54.7 非法带宽被 write_env_config 拒绝且不落盘"
 else
     bad "54.7 非法带宽被写进了 env.conf"
+fi
+
+# 55. 出口槽位 Hy2 Brutal 带宽（EXIT<n>_UP_MBPS / EXIT<n>_DOWN_MBPS）
+group "55. 出口槽位 Hy2 带宽（EXIT<n>_UP_MBPS / EXIT<n>_DOWN_MBPS）"
+
+G55="$TMPD/g55"; mkdir -p "$G55"
+_mk55() { # $1=up $2=down；都空表示不写入
+    cp "$SCRIPT_DIR/tests/golden/env.conf" "$G55/env.conf"
+    if [[ -n "${1:-}" || -n "${2:-}" ]]; then
+        printf 'EXIT1_UP_MBPS="%s"\nEXIT1_DOWN_MBPS="%s"\n' "${1:-}" "${2:-}" >> "$G55/env.conf"
+    fi
+}
+_render55() {
+    render_py --env "$G55/env.conf" --config "$G55/config.json" >/dev/null 2>&1
+}
+
+# 55.1 空值：必须与黄金夹具逐字节一致（零行为变化）
+_mk55 "" ""
+_render55
+if cmp -s "$SCRIPT_DIR/tests/golden/config.json" "$G55/config.json"; then
+    ok "55.1 空出口带宽渲染与黄金夹具逐字节一致"
+else
+    bad "55.1 空出口带宽改变了 config.json" "$(diff "$SCRIPT_DIR/tests/golden/config.json" "$G55/config.json" 2>/dev/null | head -3 | tr '\n' ' ')"
+fi
+
+# 55.2 100/100：只给对应 exit-out 增加 up_mbps/down_mbps
+_mk55 100 100
+_render55
+_r55=$(python3 - "$G55/config.json" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1]))
+o=[x for x in d["outbounds"] if x.get("tag")=="exit-out"][0]
+print(o.get("up_mbps"), o.get("down_mbps"))
+PY
+)
+if [[ "$_r55" == "100 100" ]]; then
+    ok "55.2 100/100 正确写入 exit-out"
+else
+    bad "55.2 出口带宽字段未正确写入" "$_r55"
+fi
+
+# 55.3 只填一个字段：渲染必须失败
+_mk55 100 ""
+if _render55; then
+    bad "55.3 单边出口带宽未被渲染器拒绝"
+else
+    ok "55.3 单边出口带宽被渲染器拒绝"
+fi
+
+# 55.4 非数字：渲染必须失败
+_mk55 abc 100
+if _render55; then
+    bad "55.4 非数字出口带宽未被渲染器拒绝"
+else
+    ok "55.4 非数字出口带宽被渲染器拒绝"
+fi
+
+# 55.5 重写 env.conf 时两个字段必须保留
+_mk55 100 100
+( ENV_FILE="$G55/env.conf"
+  EXIT1_UP_MBPS=100; EXIT1_DOWN_MBPS=100
+  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
+  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
+  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok55
+  hy_domain=""; target_host=203.0.113.11
+  EXIT1_TYPE=hy2; EXIT1_SERVER=isif.example.com; EXIT1_PORT=8443; EXIT1_PASS=p1
+  write_env_config 2>/dev/null || true
+)
+if grep -qx 'EXIT1_UP_MBPS="100"' "$G55/env.conf" && grep -qx 'EXIT1_DOWN_MBPS="100"' "$G55/env.conf"; then
+    ok "55.5 重写 env.conf 后出口带宽字段未丢失"
+else
+    bad "55.5 重写 env.conf 丢失出口带宽字段" "$(grep -c '^EXIT1_.*_MBPS=' "$G55/env.conf" 2>/dev/null)"
+fi
+
+# 55.6 显式空串必须清空并让渲染回到无带宽字段（回到 BBR）
+_mk55 100 100
+( ENV_FILE="$G55/env.conf"
+  EXIT1_UP_MBPS=""; EXIT1_DOWN_MBPS=""
+  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
+  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
+  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok55
+  hy_domain=""; target_host=203.0.113.11
+  EXIT1_TYPE=hy2; EXIT1_SERVER=isif.example.com; EXIT1_PORT=8443; EXIT1_PASS=p1
+  write_env_config 2>/dev/null || true
+)
+_render55
+_clear55=$(python3 - "$G55/config.json" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1]))
+o=[x for x in d["outbounds"] if x.get("tag")=="exit-out"][0]
+print("up_mbps" in o or "down_mbps" in o)
+PY
+)
+if grep -qx 'EXIT1_UP_MBPS=""' "$G55/env.conf" && grep -qx 'EXIT1_DOWN_MBPS=""' "$G55/env.conf" && [[ "$_clear55" == "False" ]]; then
+    ok "55.6 显式空串清空出口带宽并停止输出字段"
+else
+    bad "55.6 显式空串未能清空出口带宽" "$_clear55"
+fi
+
+# 55.7 write_env_config 拒绝非法值且不落盘
+( ENV_FILE="$G55/bad.conf"
+  EXIT1_UP_MBPS=100; EXIT1_DOWN_MBPS=abc
+  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
+  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
+  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok55
+  hy_domain=""; target_host=203.0.113.11
+  EXIT1_TYPE=hy2; EXIT1_SERVER=isif.example.com; EXIT1_PORT=8443; EXIT1_PASS=p1
+  write_env_config 2>/dev/null
+)
+if [[ $? -ne 0 && ! -f "$G55/bad.conf" ]]; then
+    ok "55.7 非法出口带宽被 write_env_config 拒绝且不落盘"
+else
+    bad "55.7 非法出口带宽被写进了 env.conf"
 fi
 
 # ---------- 汇总 ----------

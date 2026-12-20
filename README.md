@@ -434,16 +434,27 @@ DIRECT_SUFFIXES="example.com"          # 多个后缀用空格分隔
 </details>
 
 <details>
-<summary>⚡ 可选：Hy2 入站带宽（Brutal，抗丢包）</summary>
+<summary>⚡ 可选：Hy2 带宽（Brutal，抗丢包）</summary>
 
-当入口 → 落地链路存在丢包、BBR 单流跑不满时，可在**落地机**的 `/etc/sing-box/env.conf` 里同时声明 Hy2 入站带宽，让服务端按声明值使用 Brutal 并做每客户端限速：
+当入口 → 落地链路存在丢包、BBR 单流跑不满时，可以在两端分别声明带宽。
+
+**落地机入站（服务端）**：在 `/etc/sing-box/env.conf` 里同时声明：
 
 ```bash
 HY_UP_MBPS="250"      # 落地机上行（客户端下载方向）
 HY_DOWN_MBPS="250"    # 落地机下行（客户端上传方向）
 ```
 
-两个字段必须同时填写正整数；留空（默认）不输出字段，走 BBR。声明值应接近链路实际承载，过大反而会因丢包/拥塞变慢。改完重启 sing-box 生效，客户端重连即可，订阅无需重拉。
+**入口机出口槽位（客户端 outbound）**：在入口机的 `env.conf` 里给对应槽位同时声明：
+
+```bash
+EXIT3_UP_MBPS="100"     # 入口机上行（客户端上传方向）
+EXIT3_DOWN_MBPS="100"   # 入口机下行（客户端下载方向）
+```
+
+两组字段都必须同时填写正整数；留空（默认）不输出字段，走 BBR。按 Hysteria2 协商，**只有客户端 outbound 声明带宽，入口→落地链路才会真正使用 Brutal**；只设置落地机 `HY_UP_MBPS/HY_DOWN_MBPS` 时，它只是 Brutal 模式下的上限，订阅客户端不声明带宽仍走 BBR。
+
+声明值应接近链路实际承载，过大反而会因丢包/拥塞变慢；先保守取值 A/B 实测再调整。改完执行 `apply_exit_reload` / 重启 sing-box 生效，客户端重连即可，订阅无需重拉。
 </details>
 
 ---

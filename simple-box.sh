@@ -1826,9 +1826,11 @@ def link_line(env, proto, name, port, slot=None):
     srv = env.get("CONNECT_HOST") or env.get("SERVER_IP")
     if proto == "reality":
         uuid = slot["VL_UUID"] if slot else env.get("VL_UUID")
-        return ("vless://%s@%s:%s?security=reality&encryption=none&pbk=%s&headerType=none&fp=chrome"
+        fp = env.get("LINK_FP") or "chrome"
+        fp_key = "fingerprint" if env.get("LINK_FP") else "fp"
+        return ("vless://%s@%s:%s?security=reality&encryption=none&pbk=%s&headerType=none&%s=%s"
                 "&type=tcp&flow=xtls-rprx-vision&sni=%s&sid=%s#%s"
-                % (uuid, srv, port, env.get("VL_PUBKEY"), env.get("VL_SNI"), env.get("VL_SHORTID"), name))
+                % (uuid, srv, port, env.get("VL_PUBKEY"), fp_key, fp, env.get("VL_SNI"), env.get("VL_SHORTID"), name))
     pw = slot["HY_PW"] if slot else env.get("HY_PASS")
     ins = "1" if (env.get("CERT_MODE") != "domain" or is_ip(env.get("HY_DOMAIN") or srv)) else "0"
     return "hy2://%s@%s:%s/?sni=%s&insecure=%s#%s" % (
@@ -2010,7 +2012,7 @@ state_overlay_args() {
     local v n f
     for v in PROTO_SET VL_PORT VL_SNI VL_UUID VL_PRIVKEY VL_PUBKEY VL_SHORTID \
              HY_PORT HY_PASS HY_DOMAIN CONNECT_HOST NODE_PREFIX SERVER_IP CERT_MODE \
-             DIRECT_SUFFIXES SUB_TOKEN EXIT_SLOTS_MAX OUTBOUND_STRATEGY; do
+             DIRECT_SUFFIXES SUB_TOKEN EXIT_SLOTS_MAX OUTBOUND_STRATEGY LINK_FP; do
         [[ -n "${!v+x}" ]] && printf '%s=%s\n' "$v" "${!v:-}"
     done
     for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
@@ -2161,6 +2163,16 @@ write_env_config() {
             ;;
     esac
     OUTBOUND_STRATEGY="$outbound_strategy"
+    # Shadowrocket links.txt 的指纹覆盖：空值保持默认 fp=chrome；非空时写 fingerprint=<值>。
+    local link_fp="${LINK_FP:-}"
+    if [[ -z "${LINK_FP+x}" && -f "$ENV_FILE" ]]; then
+        link_fp=$(grep -oP '^LINK_FP="\K[^"]*' "$ENV_FILE" 2>/dev/null || true)
+    fi
+    if [[ -n "$link_fp" && ! "$link_fp" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+        echo -e "${RED}内部错误: LINK_FP 取值非法 (${link_fp})，已中止写入 ${ENV_FILE}。${PLAIN}" >&2
+        return 1
+    fi
+    LINK_FP="$link_fp"
     # 所有槽统一写 EXIT<n>_*，由循环统一写出，加槽位只需要改 EXIT_SLOTS_MAX。
     local _env_tmp
     _env_tmp=$(mktemp "${ENV_FILE}.tmp.XXXXXX") || {
@@ -2189,6 +2201,7 @@ CERT_MODE="$(_env_dq "${CERT_MODE:-selfsigned}")"
 PROTO_SET="$(_env_dq "${PROTO_SET}")"
 DIRECT_SUFFIXES="$(_env_dq "${direct_suffixes}")"
 OUTBOUND_STRATEGY="$(_env_dq "${outbound_strategy}")"
+LINK_FP="$(_env_dq "${link_fp}")"
 EOF
         for ((_n = 1; _n <= EXIT_SLOTS_MAX; _n++)); do
             for _f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW; do

@@ -1746,7 +1746,7 @@ def build_config(env, cert_dir=DEFAULT_CERT_DIR):
             if s["HY_PW"]:
                 users.append({"name": f"exit{n}", "password": s["HY_PW"]})
         inbounds.append({
-            "type": "hysteria2", "tag": "hy2-in", "listen": "0.0.0.0",
+            "type": "hysteria2", "tag": "hy2-in", "listen": env.get("HY_LISTEN") or "0.0.0.0",
             "listen_port": int(hy_port), "users": users,
             "tls": {"enabled": True,
                     "certificate_path": f"{cert_dir}/fullchain.cer",
@@ -2172,6 +2172,19 @@ write_env_config() {
         return 1
     fi
     LINK_FP="$link_fp"
+    # Hy2 入站监听地址：默认 0.0.0.0；需要 IPv6 双栈时设为 ::（部署方配置，重写时保留）
+    local hy_listen="${HY_LISTEN:-}"
+    if [[ -z "${HY_LISTEN+x}" && -f "$ENV_FILE" ]]; then
+        hy_listen=$(grep -oP '^HY_LISTEN="\K[^"]*' "$ENV_FILE" 2>/dev/null || true)
+    fi
+    case "$hy_listen" in
+        ""|0.0.0.0|::) ;;
+        *)
+            echo -e "${RED}内部错误: HY_LISTEN 取值非法 (${hy_listen})，已中止写入 ${ENV_FILE}。${PLAIN}" >&2
+            return 1
+            ;;
+    esac
+    HY_LISTEN="$hy_listen"
     # 所有槽统一写 EXIT<n>_*，由循环统一写出，加槽位只需要改 EXIT_SLOTS_MAX。
     local _env_tmp
     _env_tmp=$(mktemp "${ENV_FILE}.tmp.XXXXXX") || {
@@ -2193,6 +2206,7 @@ HY_DOMAIN="$(_env_dq "${hy_domain}")"
 CONNECT_HOST="$(_env_dq "${connect_host:-$server_ip}")"
 TARGET_HOST="$(_env_dq "${target_host}")"
 HY_PORT="$(_env_dq "${hy_port}")"
+HY_LISTEN="$(_env_dq "${hy_listen}")"
 HY_PASS="$(_env_dq "${hy_password}")"
 SUB_PORT="$(_env_dq "${sub_port}")"
 SUB_TOKEN="$(_env_dq "${sub_token}")"

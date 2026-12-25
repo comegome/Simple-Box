@@ -1679,7 +1679,7 @@ import pathlib
 import re
 import sys
 
-FIELDS = ("TYPE", "SERVER", "PORT", "PASS", "SNI", "SKIP_CERT", "LABEL", "VL_UUID", "HY_PW")
+FIELDS = ("TYPE", "SERVER", "PORT", "PASS", "SNI", "SKIP_CERT", "LABEL", "VL_UUID", "HY_PW", "TCP_ONLY")
 PROTO_LABEL = {"reality": "TCP", "hy2": "UDP"}
 DEFAULT_CERT_DIR = "/etc/sing-box/cert"
 
@@ -1743,7 +1743,7 @@ def build_config(env, cert_dir=DEFAULT_CERT_DIR):
     if "hy2" in provs and hy_port:
         users = [{"password": env.get("HY_PASS")}]
         for n, s in env.active_slots():
-            if s["HY_PW"]:
+            if s["HY_PW"] and s.get("TCP_ONLY") != "true":
                 users.append({"name": f"exit{n}", "password": s["HY_PW"]})
         inbounds.append({
             "type": "hysteria2", "tag": "hy2-in", "listen": env.get("HY_LISTEN") or "0.0.0.0",
@@ -1840,6 +1840,13 @@ def node_port(env, proto):
     return env.get("VL_PORT") if proto == "reality" else env.get("HY_PORT")
 
 
+def slot_protos(env, slot):
+    ps = [p for p in env.protocols() if node_port(env, p)]
+    if slot.get("TCP_ONLY") == "true":
+        ps = [p for p in ps if p == "reality"]
+    return ps
+
+
 def render_subscriptions(env, web_root, template_path):
     token = env.get("SUB_TOKEN")
     prefix = env.get("NODE_PREFIX")
@@ -1853,7 +1860,7 @@ def render_subscriptions(env, web_root, template_path):
     for p in provs:
         prov_lines.append(proxy_block(env, p, f"{prefix}-{PROTO_LABEL[p]}", node_port(env, p)))
     for n, s in slots:
-        for p in provs:
+        for p in slot_protos(env, s):
             prov_lines.append(proxy_block(env, p, f"{prefix}-{PROTO_LABEL[p]}-{s['LABEL']}", node_port(env, p), s))
     provider = "".join(prov_lines)
     _write(outdir / "provider.yaml", tidy_proxies(provider))
@@ -1863,7 +1870,7 @@ def render_subscriptions(env, web_root, template_path):
     for p in provs:
         links.append(link_line(env, p, f"{prefix}-{PROTO_LABEL[p]}", node_port(env, p)))
     for n, s in slots:
-        for p in provs:
+        for p in slot_protos(env, s):
             links.append(link_line(env, p, f"{prefix}-{PROTO_LABEL[p]}-{s['LABEL']}", node_port(env, p), s))
     _write(outdir / "links.txt", "\n\n".join(links) + "\n")
 
@@ -1882,12 +1889,14 @@ def render_subscriptions(env, web_root, template_path):
     for p in provs:
         body += proxy_block(env, p, f"{prefix}-{PROTO_LABEL[p]}", node_port(env, p))
     for n, s in slots:
-        for p in provs:
+        for p in slot_protos(env, s):
             body += proxy_block(env, p, f"{prefix}-{PROTO_LABEL[p]}-{s['LABEL']}", node_port(env, p), s)
     body += '\nproxy-groups:\n  - name: "📌节点选择"\n    type: select\n    proxies:\n'
     for p in provs:
         body += f'      - "{prefix}-{PROTO_LABEL[p]}"\n'
         for n, s in slots:
+            if s.get("TCP_ONLY") == "true" and p != "reality":
+                continue
             body += f'      - "{prefix}-{PROTO_LABEL[p]}-{s["LABEL"]}"\n'
     body += '      - "DIRECT"\n'
     _write(outdir / "config.yaml", tidy_proxies(body))
@@ -2015,7 +2024,7 @@ state_overlay_args() {
         [[ -n "${!v+x}" ]] && printf '%s=%s\n' "$v" "${!v:-}"
     done
     for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
-        for f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW; do
+        for f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
             v="EXIT${n}_${f}"
             [[ -n "${!v+x}" ]] && printf '%s=%s\n' "$v" "${!v:-}"
         done
@@ -2217,7 +2226,7 @@ OUTBOUND_STRATEGY="$(_env_dq "${outbound_strategy}")"
 LINK_FP="$(_env_dq "${link_fp}")"
 EOF
         for ((_n = 1; _n <= EXIT_SLOTS_MAX; _n++)); do
-            for _f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW; do
+            for _f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
                 _v="EXIT${_n}_${_f}"
                 printf 'EXIT%d_%s="%s"\n' "$_n" "$_f" "$(_env_dq "${!_v:-}")" >> "$_env_tmp"
             done
@@ -3167,7 +3176,7 @@ hydrate_exit_vars() {
     [[ -n "${ENV_FILE:-}" && -f "$ENV_FILE" ]] || return 0
     local n f k cur
     for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
-        for f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW; do
+        for f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
             k="EXIT${n}_${f}"; cur="${!k:-}"
             [[ -n "$cur" ]] && continue
             printf -v "$k" '%s' "$(env_get_kv "$k" 2>/dev/null || true)"
@@ -3182,7 +3191,7 @@ persist_exit_vars() {
     local n f v
     local -a ovr=()
     for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
-        for f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW; do
+        for f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
             v="EXIT${n}_${f}"
             [[ -n "${!v+x}" ]] && ovr+=("$v=${!v:-}")
         done

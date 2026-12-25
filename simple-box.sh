@@ -1254,12 +1254,16 @@ print_io_status() {
         exit_slot_env "$n"
         # 所有槽共用主入站：显示真实监听端口，不再显示已废弃的每槽入口端口
         ep=""
-        set_has "vless-reality-in" && ep="TCP ${VL_PORT:-443}"
-        set_has "hy2-in" && ep="${ep:+$ep / }UDP ${HY_PORT:-8443}"
+        if [[ "$SE_TYPE" == "ss2022" ]]; then
+            set_has "vless-reality-in" && ep="TCP ${VL_PORT:-443}"
+        else
+            set_has "vless-reality-in" && ep="TCP ${VL_PORT:-443}"
+            set_has "hy2-in" && ep="${ep:+$ep / }UDP ${HY_PORT:-8443}"
+        fi
         [[ -n "$ep" ]] || continue
         ep="$ep(共享)"
         _any=1
-        en="Hysteria2"
+        en="$(exit_type_label "$SE_TYPE")"
         # 连接仍用域名（落地机换 IP 时自动跟随），面板显示解析结果，便于和实测出口 IP 对照。
         # 不做缓存：解析失败就退回域名，避免出现「面板显示旧 IP」的假象。
         eshow="$SE_SERVER"
@@ -1679,7 +1683,7 @@ import pathlib
 import re
 import sys
 
-FIELDS = ("TYPE", "SERVER", "PORT", "PASS", "SNI", "SKIP_CERT", "LABEL", "VL_UUID", "HY_PW", "TCP_ONLY")
+FIELDS = ("TYPE", "METHOD", "SERVER", "PORT", "PASS", "SNI", "SKIP_CERT", "LABEL", "VL_UUID", "HY_PW", "TCP_ONLY")
 PROTO_LABEL = {"reality": "TCP", "hy2": "UDP"}
 DEFAULT_CERT_DIR = "/etc/sing-box/cert"
 
@@ -1717,6 +1721,12 @@ def slot_tag(n, kind):
     return f"exit-{kind}" if n == 1 else f"exit{n}-{kind}"
 
 
+def slot_type(slot):
+    """出口协议：hy2（默认）或 ss2022；ss/shadowsocks 为历史别名。"""
+    t = (slot.get("TYPE") or "hy2").strip().lower()
+    return "ss2022" if t in ("ss", "ss2022", "shadowsocks") else "hy2"
+
+
 def build_config(env, cert_dir=DEFAULT_CERT_DIR):
     """生成与历史实现逐字节等价的 config.json 结构。"""
     vl_port = env.get("VL_PORT")
@@ -1743,7 +1753,7 @@ def build_config(env, cert_dir=DEFAULT_CERT_DIR):
     if "hy2" in provs and hy_port:
         users = [{"password": env.get("HY_PASS")}]
         for n, s in env.active_slots():
-            if s["HY_PW"] and s.get("TCP_ONLY") != "true":
+            if slot_type(s) == "hy2" and s["HY_PW"] and s.get("TCP_ONLY") != "true":
                 users.append({"name": f"exit{n}", "password": s["HY_PW"]})
         inbounds.append({
             "type": "hysteria2", "tag": "hy2-in", "listen": env.get("HY_LISTEN") or "0.0.0.0",
@@ -1757,13 +1767,23 @@ def build_config(env, cert_dir=DEFAULT_CERT_DIR):
     rules = []
     for n, s in env.active_slots():
         tag = slot_tag(n, "out")
-        outbounds.append({
-            "type": "hysteria2", "tag": tag,
-            "server": s["SERVER"], "server_port": int(s["PORT"]),
-            "password": s["PASS"],
-            "tls": {"enabled": True, "server_name": s["SNI"] or s["SERVER"],
-                    "insecure": s["SKIP_CERT"] == "true" or is_ip(s["SNI"] or s["SERVER"])},
-        })
+        if slot_type(s) == "ss2022":
+            method = s.get("METHOD") or "2022-blake3-aes-128-gcm"
+            if method != "2022-blake3-aes-128-gcm":
+                raise SystemExit(f"EXIT{n}_METHOD 不支持: {method!r}")
+            outbounds.append({
+                "type": "shadowsocks", "tag": tag,
+                "server": s["SERVER"], "server_port": int(s["PORT"]),
+                "method": method, "password": s["PASS"],
+            })
+        else:
+            outbounds.append({
+                "type": "hysteria2", "tag": tag,
+                "server": s["SERVER"], "server_port": int(s["PORT"]),
+                "password": s["PASS"],
+                "tls": {"enabled": True, "server_name": s["SNI"] or s["SERVER"],
+                        "insecure": s["SKIP_CERT"] == "true" or is_ip(s["SNI"] or s["SERVER"])},
+            })
         rules.append({"auth_user": [f"exit{n}"], "outbound": tag})
 
     # 出站地址族策略（可选）：只作用于 direct 出站，不影响 exit<n>-out 拨号。
@@ -1842,7 +1862,8 @@ def node_port(env, proto):
 
 def slot_protos(env, slot):
     ps = [p for p in env.protocols() if node_port(env, p)]
-    if slot.get("TCP_ONLY") == "true":
+    # SS-2022 出站只承载 TCP；入口只暴露 Reality 用户，不再给 Hy2 分配凭据。
+    if slot_type(slot) == "ss2022" or slot.get("TCP_ONLY") == "true":
         ps = [p for p in ps if p == "reality"]
     return ps
 
@@ -2024,7 +2045,7 @@ state_overlay_args() {
         [[ -n "${!v+x}" ]] && printf '%s=%s\n' "$v" "${!v:-}"
     done
     for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
-        for f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
+        for f in TYPE METHOD SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
             v="EXIT${n}_${f}"
             [[ -n "${!v+x}" ]] && printf '%s=%s\n' "$v" "${!v:-}"
         done
@@ -2226,7 +2247,7 @@ OUTBOUND_STRATEGY="$(_env_dq "${outbound_strategy}")"
 LINK_FP="$(_env_dq "${link_fp}")"
 EOF
         for ((_n = 1; _n <= EXIT_SLOTS_MAX; _n++)); do
-            for _f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
+            for _f in TYPE METHOD SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
                 _v="EXIT${_n}_${_f}"
                 printf 'EXIT%d_%s="%s"\n' "$_n" "$_f" "$(_env_dq "${!_v:-}")" >> "$_env_tmp"
             done
@@ -3042,20 +3063,42 @@ uninstall_all() {
 # 槽 n>1 用 EXIT<n>_* 字段与 exit<n>-* tag。槽 1 的字段名与 tag 一个都不许改：
 # 存量节点的订阅、客户端配置全都指着它们。
 EXIT_SLOTS_MAX=5
+EXIT_SS_METHOD="2022-blake3-aes-128-gcm"
+
+# 出站协议规范名：hy2（默认）或 ss2022；历史别名 ss/shadowsocks 兼容读取。
+exit_type_canon() {
+    case "${1:-}" in
+        ss|ss2022|shadowsocks) printf 'ss2022' ;;
+        hy2|hysteria2)         printf 'hy2' ;;
+        *)                     printf '%s' "${1:-}" ;;
+    esac
+}
+
+exit_type_label() {
+    case "$(exit_type_canon "$1")" in
+        ss2022) printf 'SS-2022' ;;
+        hy2)    printf 'Hysteria2' ;;
+        *)      printf '%s' "${1:-}" ;;
+    esac
+}
 
 # 把槽 n 映射成统一局部变量 SE_*。所有槽读 EXIT<n>_*，
 # 槽 n>1 读 EXIT<n>_*；两种都直接读 env，不依赖调用方先 sync。
 exit_slot_env() {
-    local n="${1:-1}" _v
-    SE_TYPE="none"; SE_SERVER=""; SE_PORT=""; SE_SNI=""; SE_SKIP="false"
+    local n="${1:-1}" _v _type=""
+    SE_TYPE="none"; SE_METHOD="$EXIT_SS_METHOD"; SE_SERVER=""; SE_PORT=""; SE_SNI=""; SE_SKIP="false"
     SE_LABEL="SG"; SE_PASS=""; SE_UUID=""; SE_PW=""
+    _v="EXIT${n}_TYPE";      _type="${!_v:-}"
+    _v="EXIT${n}_METHOD";    [[ -n "${!_v:-}" ]] && SE_METHOD="${!_v}"
     _v="EXIT${n}_SERVER";    SE_SERVER="${!_v:-}"
     _v="EXIT${n}_PORT";      SE_PORT="${!_v:-}"
     _v="EXIT${n}_PASS";      SE_PASS="${!_v:-}"
     _v="EXIT${n}_SNI";       SE_SNI="${!_v:-}"
     _v="EXIT${n}_SKIP_CERT"; SE_SKIP="${!_v:-false}"
     _v="EXIT${n}_LABEL";     SE_LABEL="${!_v:-EXIT${n}}"
-    [[ -n "$SE_SERVER" ]] && SE_TYPE="hy2"
+    if [[ -n "$SE_SERVER" ]]; then
+        SE_TYPE="$(exit_type_canon "${_type:-hy2}")"
+    fi
     # 渲染期派生（槽 1..N 统一）：落点 SNI 是裸 IP ⇒ 对方必然用自签证书，校验必须关掉。
     if [[ "$SE_SNI" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then SE_SKIP="true"; fi
     SE_UUID="$(exit_slot_get "$n" UUID)"
@@ -3176,7 +3219,7 @@ hydrate_exit_vars() {
     [[ -n "${ENV_FILE:-}" && -f "$ENV_FILE" ]] || return 0
     local n f k cur
     for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
-        for f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
+        for f in TYPE METHOD SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
             k="EXIT${n}_${f}"; cur="${!k:-}"
             [[ -n "$cur" ]] && continue
             printf -v "$k" '%s' "$(env_get_kv "$k" 2>/dev/null || true)"
@@ -3191,7 +3234,7 @@ persist_exit_vars() {
     local n f v
     local -a ovr=()
     for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
-        for f in TYPE SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
+        for f in TYPE METHOD SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
             v="EXIT${n}_${f}"
             [[ -n "${!v+x}" ]] && ovr+=("$v=${!v:-}")
         done
@@ -3747,8 +3790,8 @@ PYEOF
 }
 
 # 从订阅 URL（provider.yaml）导入出口参数；打印 KEY<TAB>VALUE 供白名单赋值
-# $2 = 槽位号：统一输出 EXIT<n>_SERVER/PORT/PASS/SNI。
-# 出口只支持 Hysteria2：订阅里没有 hy2 节点就判定导入失败。
+# $2 = 槽位号：统一输出 EXIT<n>_TYPE/SERVER/PORT/PASS/SNI/METHOD。
+# 优先导入 Hysteria2 节点，其次 SS-2022（仅 2022-blake3-aes-128-gcm）。
 exit_parse_url() {
     local url="${1:-}" slot="${2:-1}"
     local body
@@ -3797,12 +3840,24 @@ def pick(t):
     return None
 
 b = pick("hysteria2")
+ptype = "hy2"
+if not b:
+    b = pick("shadowsocks")
+    ptype = "ss2022"
 if b:
     _slot = sys.argv[2] if len(sys.argv) > 2 and sys.argv[2] else "1"
-    for k, v in ((f"EXIT{_slot}_SERVER", b.get("server", "")),
-                 (f"EXIT{_slot}_PORT", b.get("port", "")),
-                 (f"EXIT{_slot}_PASS", b.get("password", "")),
-                 (f"EXIT{_slot}_SNI", b.get("sni") or b.get("server", ""))):
+    pairs = [(f"EXIT{_slot}_TYPE", ptype),
+             (f"EXIT{_slot}_SERVER", b.get("server", "")),
+             (f"EXIT{_slot}_PORT", b.get("port", "")),
+             (f"EXIT{_slot}_PASS", b.get("password", ""))]
+    if ptype == "ss2022":
+        method = b.get("method") or b.get("cipher") or ""
+        if method != "2022-blake3-aes-128-gcm":
+            sys.exit(1)
+        pairs.append((f"EXIT{_slot}_METHOD", method))
+    else:
+        pairs.append((f"EXIT{_slot}_SNI", b.get("sni") or b.get("server", "")))
+    for k, v in pairs:
         print(f"{k}\t{v}")
     sys.exit(0)
 sys.exit(1)
@@ -3827,6 +3882,14 @@ PY
             *_PASS)
                 v=$(printf '%s' "$v" | tr -d '\000-\037')
                 [[ -n "$v" ]] || { echo -e "${RED}导入失败：密码为空${PLAIN}" >&2; return 1; } ;;
+            *_TYPE)
+                case "$v" in
+                    hy2|ss2022|ss|shadowsocks) v=$(exit_type_canon "$v") ;;
+                    *) echo -e "${RED}导入失败：不支持的出口协议 ${v}${PLAIN}" >&2; return 1 ;;
+                esac ;;
+            *_METHOD)
+                [[ "$v" == "$EXIT_SS_METHOD" ]] || {
+                    echo -e "${RED}导入失败：只支持 SS-2022 ${EXIT_SS_METHOD}${PLAIN}" >&2; return 1; } ;;
             *) continue ;;
         esac
         printf '%s\t%s\n' "$k" "$v"
@@ -4157,8 +4220,12 @@ exit_detail() {
         exit_slot_env "$n"
         _any=1
         _res=$(timeout 2 getent ahostsv4 "$SE_SERVER" 2>/dev/null | awk '{print $1; exit}')
-        echo -e " 出口 ${n}: ${CYAN}[Hysteria2]${PLAIN} → ${SE_SERVER}:${SE_PORT}${_res:+  (${_res})}"
-        echo -e "   入口: 共享主端口 TCP ${VL_PORT:-443} / UDP ${HY_PORT:-8443}（user: exit${n}）"
+        echo -e " 出口 ${n}: ${CYAN}[$(exit_type_label "$SE_TYPE")]${PLAIN} → ${SE_SERVER}:${SE_PORT}${_res:+  (${_res})}"
+        if [[ "$SE_TYPE" == "ss2022" ]]; then
+            echo -e "   入口: 共享主端口 TCP ${VL_PORT:-443}（user: exit${n}，仅 Reality）"
+        else
+            echo -e "   入口: 共享主端口 TCP ${VL_PORT:-443} / UDP ${HY_PORT:-8443}（user: exit${n}）"
+        fi
         echo -e "   后缀: -${SE_LABEL}"
         echo
     done
@@ -4168,15 +4235,21 @@ exit_detail() {
 }
 
 # 保存一个槽位并重建（新增 / 编辑共用）
-# $1=槽位 $2=落点地址 $3=落点端口 $4=密码 $5=SNI $6=后缀 $7=入口 Reality 端口 $8=入口 Hysteria2 端口
+# $1=槽位 $2=落点地址 $3=落点端口 $4=密码 $5=SNI $6=后缀 $7=skip_cert
+# $8=协议（hy2|ss2022，默认 hy2）；$9=SS-2022 方法（固定 2022-blake3-aes-128-gcm）
 exit_save_slot() {
-    local n="$1"
+    local n="$1" ptype pmethod old_type
+    ptype="$(exit_type_canon "${8:-hy2}")"
+    case "$ptype" in hy2|ss2022) ;; *) return 1 ;; esac
+    pmethod="${9:-$EXIT_SS_METHOD}"
+    [[ "$ptype" == "ss2022" ]] && pmethod="$EXIT_SS_METHOD"
+    old_type="$(exit_type_canon "$(exit_slot_get "$n" TYPE)")"
     exit_slot_set "$n" SERVER "$2"
     exit_slot_set "$n" PORT "$3"
     exit_slot_set "$n" PASS "$4"
     exit_slot_set "$n" SNI "$5"
     exit_slot_set "$n" LABEL "$6"
-    # 第 9 个参数显式给 skip；没给时按「落点是裸 IP ⇒ 自签证书」兜底。
+    # 第 7 个参数显式给 skip；没给时按「落点是裸 IP ⇒ 自签证书」兜底。
     # 不自作主张只依赖 IP 形状：落地用自签但填了域名的场景同样存在。
     if [[ -n "${7:-}" ]]; then
         exit_slot_set "$n" SKIP_CERT "$7"
@@ -4185,13 +4258,31 @@ exit_save_slot() {
     else
         exit_slot_set "$n" SKIP_CERT "false"
     fi
-    exit_slot_set "$n" TYPE "hy2"
+    exit_slot_set "$n" TYPE "$ptype"
+    exit_slot_set "$n" METHOD "$([[ "$ptype" == "ss2022" ]] && printf '%s' "$pmethod")"
+    # SS-2022 出站天然只走 TCP，不再需要 TCP_ONLY 兼容开关；从 SS 切回 Hy2 时清掉旧标记。
+    if [[ "$ptype" == "ss2022" || "$old_type" == "ss2022" ]]; then
+        exit_slot_set "$n" TCP_ONLY ""
+    fi
     apply_exit_reload || return 1
     return 0
 }
 
+# 交互式选择出站协议；默认沿用当前值（新槽默认 Hysteria2）。
+exit_ask_type() {
+    local cur def ans
+    cur="$(exit_type_canon "${1:-hy2}")"
+    def="1"; [[ "$cur" == "ss2022" ]] && def="2"
+    ask "出口协议 [1=Hysteria2 2=SS-2022，默认 ${def}]: " ans
+    ans="$(trim_string "$ans")"; ans="${ans:-$def}"
+    case "$ans" in
+        2|ss|ss2022|SS|SS-2022) printf 'ss2022' ;;
+        *)                      printf 'hy2' ;;
+    esac
+}
+
 exit_add() {
-    local n srv prt pw sni lbl evl ehy dvl dhy mode="" url="" _imp="" _k _v _ans="" _sk="" skip_flag=""
+    local n srv prt pw sni lbl evl ehy dvl dhy mode="" url="" _imp="" _k _v _ans="" _sk="" skip_flag="" ptype="hy2" pmethod="$EXIT_SS_METHOD"
     if ! n=$(exit_next_free_slot); then
         echo -e "${YELLOW}已达上限 ${EXIT_SLOTS_MAX} 个出口，请先删除一个${PLAIN}"
         read -r -p "按回车返回..." _ || true
@@ -4205,26 +4296,36 @@ exit_add() {
     if [[ "$mode" == "1" ]]; then
         ask "粘贴落地机的 provider.yaml 地址: " url
         if [[ -z "$url" ]] || ! _imp=$(exit_parse_url "$url" "$n"); then
-            echo -e "${RED}✗ 导入失败：地址不可达，或对方没有 Hysteria2 节点${PLAIN}"
-            echo -e "${YELLOW}  出口只支持 Hysteria2 落地。${PLAIN}"
+            echo -e "${RED}✗ 导入失败：地址不可达，或对方没有 Hysteria2 / SS-2022 节点${PLAIN}"
             read -r -p "按回车返回..." _ || true
             return 0
         fi
         while IFS=$'\t' read -r _k _v; do
             case "$_k" in
-                EXIT[0-9]_SERVER|EXIT[0-9]_PORT|EXIT[0-9]_PASS|EXIT[0-9]_SNI)
+                EXIT[0-9]_TYPE|EXIT[0-9]_METHOD|EXIT[0-9]_SERVER|EXIT[0-9]_PORT|EXIT[0-9]_PASS|EXIT[0-9]_SNI)
                     printf -v "$_k" '%s' "$_v" ;;
             esac
         done <<< "$_imp"
         srv=$(exit_slot_get "$n" SERVER); prt=$(exit_slot_get "$n" PORT)
         pw=$(exit_slot_get "$n" PASS);   sni=$(exit_slot_get "$n" SNI)
-        echo -e "${GREEN}✓ 已导入落点 ${srv}:${prt}${PLAIN}"
+        ptype="$(exit_type_canon "$(exit_slot_get "$n" TYPE)")"
+        pmethod="$(exit_slot_get "$n" METHOD)"; [[ -n "$pmethod" ]] || pmethod="$EXIT_SS_METHOD"
+        echo -e "${GREEN}✓ 已导入 $(exit_type_label "$ptype") 落点 ${srv}:${prt}${PLAIN}"
     else
-        ask_trim "落点地址 [${srv:-必填}]: " "$srv" srv
-        ask_trim "落点端口 [${prt:-8443}]: " "${prt:-8443}" prt
-        ask "落点 Hysteria2 密码 [回车沿用]: " _ans
-        pw="${_ans:-$pw}"
-        ask_trim "落点 SNI [${sni:-$srv}]: " "${sni:-$srv}" sni
+        ptype="$(exit_ask_type hy2)"
+        if [[ "$ptype" == "ss2022" ]]; then
+            ask_trim "落点地址 [${srv:-必填}]: " "$srv" srv
+            ask_trim "落点端口 [${prt:-443}]: " "${prt:-443}" prt
+            ask "落点 SS-2022 密码 [回车沿用]: " _ans
+            pw="${_ans:-$pw}"
+            sni=""
+        else
+            ask_trim "落点地址 [${srv:-必填}]: " "$srv" srv
+            ask_trim "落点端口 [${prt:-8443}]: " "${prt:-8443}" prt
+            ask "落点 Hysteria2 密码 [回车沿用]: " _ans
+            pw="${_ans:-$pw}"
+            ask_trim "落点 SNI [${sni:-$srv}]: " "${sni:-$srv}" sni
+        fi
     fi
 
     if [[ -z "$srv" || -z "$pw" ]] || ! validate_port "$prt"; then
@@ -4232,9 +4333,13 @@ exit_add() {
         read -r -p "按回车返回..." _ || true
         return 0
     fi
-    [[ -n "$sni" ]] || sni="$srv"
-    _sk=""; ask "落地证书 [1=正规域名证书 2=自签(IP，跳过校验)，默认 2]: " _sk
-    [[ "$_sk" == "1" ]] && skip_flag="false" || skip_flag="true"
+    if [[ "$ptype" == "ss2022" ]]; then
+        sni=""; skip_flag="false"
+    else
+        [[ -n "$sni" ]] || sni="$srv"
+        _sk=""; ask "落地证书 [1=正规域名证书 2=自签(IP，跳过校验)，默认 2]: " _sk
+        [[ "$_sk" == "1" ]] && skip_flag="false" || skip_flag="true"
+    fi
 
     ask_trim "节点后缀 [${lbl:-EXIT$n}]: " "${lbl:-EXIT$n}" lbl
     if [[ ! "$lbl" =~ ^[A-Za-z0-9_-]+$ ]]; then
@@ -4243,8 +4348,12 @@ exit_add() {
         return 0
     fi
 
-    if exit_save_slot "$n" "$srv" "$prt" "$pw" "$sni" "$lbl" "$skip_flag"; then
-        echo -e "${GREEN}✓ 出口 ${n} 已保存（Hysteria2 → ${srv}:${prt}，入口共用 ${VL_PORT:-443}/${HY_PORT:-8443}）${PLAIN}"
+    if exit_save_slot "$n" "$srv" "$prt" "$pw" "$sni" "$lbl" "$skip_flag" "$ptype" "$pmethod"; then
+        if [[ "$ptype" == "ss2022" ]]; then
+            echo -e "${GREEN}✓ 出口 ${n} 已保存（SS-2022 → ${srv}:${prt}，入口仅 Reality TCP ${VL_PORT:-443}）${PLAIN}"
+        else
+            echo -e "${GREEN}✓ 出口 ${n} 已保存（Hysteria2 → ${srv}:${prt}，入口共用 ${VL_PORT:-443}/${HY_PORT:-8443}）${PLAIN}"
+        fi
         report_exit_health "$n"
     else
         echo -e "${RED}✗ 应用失败${PLAIN}"
@@ -4253,23 +4362,38 @@ exit_add() {
 }
 
 exit_edit() {
-    local n srv prt pw sni lbl evl ehy dvl dhy _ans="" _sk="" _skd="" skip_flag=""
+    local n srv prt pw sni lbl evl ehy dvl dhy _ans="" _sk="" _skd="" skip_flag="" ptype pmethod
     n=$(exit_pick_slot) || return 0
     exit_slot_env "$n"
     srv="$SE_SERVER"; prt="$SE_PORT"; pw="$SE_PASS"; sni="$SE_SNI"
-    lbl="$SE_LABEL"
+    lbl="$SE_LABEL"; ptype="$(exit_type_canon "$SE_TYPE")"; pmethod="$SE_METHOD"
+    ptype="$(exit_ask_type "$ptype")"
 
-    ask_trim "落点地址 [${srv:-必填}]: " "$srv" srv
-    ask_trim "落点端口 [${prt:-8443}]: " "${prt:-8443}" prt
-    ask "落点 Hysteria2 密码 [回车沿用]: " _ans
-    pw="${_ans:-$pw}"
-    ask_trim "落点 SNI [${sni:-$srv}]: " "${sni:-$srv}" sni
+    if [[ "$ptype" == "ss2022" ]]; then
+        ask_trim "落点地址 [${srv:-必填}]: " "$srv" srv
+        ask_trim "落点端口 [${prt:-443}]: " "${prt:-443}" prt
+        ask "落点 SS-2022 密码 [回车沿用]: " _ans
+        pw="${_ans:-$pw}"
+        sni=""; skip_flag="false"
+    else
+        ask_trim "落点地址 [${srv:-必填}]: " "$srv" srv
+        ask_trim "落点端口 [${prt:-8443}]: " "${prt:-8443}" prt
+        ask "落点 Hysteria2 密码 [回车沿用]: " _ans
+        pw="${_ans:-$pw}"
+        ask_trim "落点 SNI [${sni:-$srv}]: " "${sni:-$srv}" sni
+        _skd="2"; [[ "$SE_SKIP" == "true" ]] || _skd="1"
+        _sk=""; ask "落地证书 [1=正规域名证书 2=自签(IP，跳过校验)，当前 ${_skd}]: " _sk
+        _sk="${_sk:-$_skd}"
+        [[ "$_sk" == "1" ]] && skip_flag="false" || skip_flag="true"
+    fi
     if [[ -z "$srv" || -z "$pw" ]] || ! validate_port "$prt"; then
         echo -e "${RED}落点地址 / 端口 / 密码不完整${PLAIN}"
         read -r -p "按回车返回..." _ || true
         return 0
     fi
-    [[ -n "$sni" ]] || sni="$srv"
+    if [[ "$ptype" == "hy2" ]]; then
+        [[ -n "$sni" ]] || sni="$srv"
+    fi
 
     ask_trim "节点后缀 [${lbl:-EXIT$n}]: " "${lbl:-EXIT$n}" lbl
     if [[ ! "$lbl" =~ ^[A-Za-z0-9_-]+$ ]]; then
@@ -4277,13 +4401,9 @@ exit_edit() {
         read -r -p "按回车返回..." _ || true
         return 0
     fi
-    _skd="2"; [[ "$SE_SKIP" == "true" ]] || _skd="1"
-    _sk=""; ask "落地证书 [1=正规域名证书 2=自签(IP，跳过校验)，当前 ${_skd}]: " _sk
-    _sk="${_sk:-$_skd}"
-    [[ "$_sk" == "1" ]] && skip_flag="false" || skip_flag="true"
 
-    if exit_save_slot "$n" "$srv" "$prt" "$pw" "$sni" "$lbl" "$skip_flag"; then
-        echo -e "${GREEN}✓ 出口 ${n} 已更新${PLAIN}"
+    if exit_save_slot "$n" "$srv" "$prt" "$pw" "$sni" "$lbl" "$skip_flag" "$ptype" "$pmethod"; then
+        echo -e "${GREEN}✓ 出口 ${n} 已更新（$(exit_type_label "$ptype")）${PLAIN}"
         report_exit_health "$n"
     else
         echo -e "${RED}✗ 应用失败${PLAIN}"
@@ -4302,7 +4422,7 @@ exit_delete() {
         return 0
     fi
     exit_slot_set "$n" TYPE "none"
-    for _k in SERVER PORT PASS SNI SKIP_CERT LABEL UUID PW; do
+    for _k in METHOD SERVER PORT PASS SNI SKIP_CERT LABEL UUID PW TCP_ONLY; do
         exit_slot_set "$n" "$_k" ""
     done
     if apply_exit_reload; then
@@ -4385,7 +4505,7 @@ menu_exit() {
         for n in $(exit_active_slots); do
             exit_slot_env "$n"
             _any=1
-            _pname="Hysteria2"
+            _pname="$(exit_type_label "$SE_TYPE")"
             printf '   %-3s%-12s%-28s%-16s%s\n' "$n" "$_pname" "${SE_SERVER}:${SE_PORT}" \
                 "TCP ${VL_PORT:-443}/UDP ${HY_PORT:-8443}" "$SE_LABEL"
         done

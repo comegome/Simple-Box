@@ -1710,7 +1710,7 @@ else
     bad "31.2 两条写配置路径结果不一致" "$(diff "$SB31/snap1" "$SB31/snap2" 2>/dev/null | head -4)"
 fi
 
-# 31.3 槽 2 为空：配置回到单槽形态；env 仍写回 8 个 EXIT2_* 字段
+# 31.3 槽 2 为空：配置回到单槽形态；env 仍写回 11 个 EXIT2_* 字段
 (
   CONF_FILE="$SB31/cfg.json"
   unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI EXIT_UUID EXIT_PBK EXIT_SID
@@ -1744,8 +1744,8 @@ _s1rule=$(sed -n 3p "$SB31/slot1only" 2>/dev/null || true)
   write_env_config 2>/dev/null || true
 )
 _n31=$(grep -c '^EXIT2_' "$SB31/env2.conf" 2>/dev/null || true)
-if [[ "$_n31" == "9" ]] && grep -q '^EXIT2_VL_UUID=' "$SB31/env2.conf" 2>/dev/null && grep -q '^NODE_PREFIX="SB"' "$SB31/env2.conf" 2>/dev/null; then
-    ok "31.3 env 写回全部 9 个 EXIT2_* 字段（含 VL_UUID/HY_PW）"
+if [[ "$_n31" == "11" ]] && grep -q '^EXIT2_VL_UUID=' "$SB31/env2.conf" 2>/dev/null && grep -q '^NODE_PREFIX="SB"' "$SB31/env2.conf" 2>/dev/null; then
+    ok "31.3 env 写回全部 11 个 EXIT2_* 字段（含 METHOD/VL_UUID/HY_PW）"
 else
     bad "31.3 env 缺少 EXIT2_* 字段或主字段没写出" "EXIT2=${_n31:-0} 个"
 fi
@@ -1776,8 +1776,8 @@ fi
   write_env_config 2>/dev/null || true
 )
 _n3=$(grep -c '^EXIT3_' "$SB31/env4.conf" 2>/dev/null || true)
-if [[ "$_n3" == "9" ]] && grep -q '^EXIT4_SERVER=""' "$SB31/env4.conf" 2>/dev/null; then
-    ok "31.4b 槽 3 写回 9 个字段、槽 4 以空值占位"
+if [[ "$_n3" == "11" ]] && grep -q '^EXIT4_SERVER=""' "$SB31/env4.conf" 2>/dev/null; then
+    ok "31.4b 槽 3 写回 11 个字段、槽 4 以空值占位"
 else
     bad "31.4b 槽 3/4 字段写回异常" "EXIT3 共 ${_n3:-0} 个"
 fi
@@ -3358,6 +3358,88 @@ else
     ok "53.19 regen 输出不含凭据"
 fi
 rm -rf "$_g53"
+
+group "54. 出口协议选项（Hy2 / SS-2022）"
+
+# 54.1 渲染器：SS-2022 槽只生成 shadowsocks 出站，且不给 Hy2 入站分配用户
+_sb54=$(mktemp -d)
+cat > "$_sb54/env.conf" <<'EOF'
+NODE_PREFIX="T"
+SERVER_IP="203.0.113.11"
+VL_PORT="443"
+VL_SNI="gh.example.com"
+VL_UUID="11111111-1111-1111-1111-111111111111"
+VL_PRIVKEY="K"
+VL_PUBKEY="P"
+VL_SHORTID="ab"
+HY_PORT="8443"
+HY_PASS="hypass"
+HY_DOMAIN=""
+CONNECT_HOST="203.0.113.11"
+SUB_PORT="8444"
+SUB_TOKEN="tok54"
+CERT_MODE="selfsigned"
+PROTO_SET="reality hy2"
+NODE_PREFIX="T"
+EXIT_SLOTS_MAX="5"
+EXIT1_TYPE="ss2022"
+EXIT1_METHOD="2022-blake3-aes-128-gcm"
+EXIT1_SERVER="ss.example.com"
+EXIT1_PORT="443"
+EXIT1_PASS="sspass"
+EXIT1_SNI=""
+EXIT1_SKIP_CERT="false"
+EXIT1_LABEL="SG1"
+EXIT1_VL_UUID="22222222-2222-2222-2222-222222222222"
+EXIT1_HY_PW="unused"
+EXIT1_TCP_ONLY=""
+EOF
+( source "$TARGET" >/dev/null 2>&1
+  unset $(compgen -v EXIT1_) 2>/dev/null || true
+  ENV_FILE="$_sb54/env.conf"; CONF_FILE="$_sb54/config.json"; TEMPLATE_FILE="$PWD/tests/golden/template.yaml"
+  CERT_DIR="$_sb54/cert"; RENDER_WEB="$_sb54/web"; render_env ) >/dev/null 2>&1
+_ok54=$(python3 - "$_sb54" <<'PY'
+import json, pathlib, sys
+d = pathlib.Path(sys.argv[1])
+cfg = json.loads((d / "config.json").read_text())
+outs = {o["tag"]: o for o in cfg["outbounds"]}
+hy = next(i for i in cfg["inbounds"] if i["tag"] == "hy2-in")
+vl = next(i for i in cfg["inbounds"] if i["tag"] == "vless-reality-in")
+prov = next((d / "web").glob("*/provider.yaml")).read_text()
+links = next((d / "web").glob("*/links.txt")).read_text()
+checks = [
+    outs["exit-out"]["type"] == "shadowsocks",
+    outs["exit-out"].get("method") == "2022-blake3-aes-128-gcm",
+    outs["exit-out"].get("password") == "sspass",
+    all(u.get("name") != "exit1" for u in hy["users"]),
+    any(u.get("name") == "exit1" for u in vl["users"]),
+    "T-TCP-SG1" in prov and "T-UDP-SG1" not in prov,
+    "T-TCP-SG1" in links and "T-UDP-SG1" not in links,
+]
+print("ok" if all(checks) else "fail:" + ",".join(str(i) for i, v in enumerate(checks) if not v))
+PY
+)
+[[ "$_ok54" == "ok" ]] && ok "54.1 SS-2022 槽只生成 shadowsocks 出站，入口只暴露 Reality" \
+    || bad "54.1 SS-2022 渲染结果不对" "$_ok54"
+rm -rf "$_sb54"
+
+# 54.2 历史别名 ss / shadowsocks 读取仍按 ss2022 处理
+_s54=$( ( source "$TARGET" >/dev/null 2>&1
+  EXIT1_TYPE="ss"; EXIT1_SERVER="a.example.com"; EXIT1_PORT="443"; EXIT1_PASS="p"; EXIT1_METHOD="2022-blake3-aes-128-gcm"
+  exit_slot_env 1; echo "$SE_TYPE|$(exit_type_label "$SE_TYPE")" ) 2>/dev/null )
+[[ "$_s54" == "ss2022|SS-2022" ]] && ok "54.2 ss 别名规范化为 ss2022" \
+    || bad "54.2 ss 别名未规范化" "$_s54"
+
+# 54.3 exit_save_slot 支持第 8 个协议参数并持久化 METHOD / 清理 TCP_ONLY
+_e54=$(mktemp)
+_s543=$( ( source "$TARGET" >/dev/null 2>&1
+  ENV_FILE="$_e54"; CONF_DIR="/tmp"; CONF_FILE="/tmp/c54.json"
+  apply_exit_reload() { return 0; }
+  exit_save_slot 1 ss.example.com 443 p1 "" SG1 false ss2022 2022-blake3-aes-128-gcm 2>/dev/null
+  echo "$EXIT1_TYPE|$EXIT1_METHOD|$EXIT1_TCP_ONLY" ) 2>/dev/null )
+[[ "$_s543" == "ss2022|2022-blake3-aes-128-gcm|" ]] && ok "54.3 exit_save_slot 保存 SS-2022 协议字段" \
+    || bad "54.3 exit_save_slot 未保存 SS-2022 字段" "$_s543"
+rm -f "$_e54"
 
 # ---------- 汇总 ----------
 printf '\n\033[1m================ 测试汇总 ================\033[0m\n'

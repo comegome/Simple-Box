@@ -450,6 +450,20 @@ SUB_ENTRIES="CN2-US=rscn2.example.net 4837-US=rs4837.example.net FlawlessNode-US
 - 改完执行 `simbo regen`（或菜单 5 → 仅重渲染），客户端重拉订阅。
 </details>
 
+<details>
+<summary>🔧 可选 env 键速查（LINK_FP / HY_LISTEN / EXIT&lt;n&gt;_TCP_ONLY）（点击展开）</summary>
+
+```bash
+LINK_FP="Chrome155"          # links.txt 的 Reality 指纹覆盖（写 fingerprint=），空 = 默认 fp=chrome
+HY_LISTEN="::"               # Hy2 入站监听地址，空/0.0.0.0 = IPv4；:: = IPv6 双栈
+EXIT2_TCP_ONLY="true"        # 该槽在订阅里只出 Reality(TCP) 节点，不暴露 Hy2(UDP) 节点
+```
+
+- 三个都是可选键，改完 `simbo regen`；`EXIT<n>_TCP_ONLY` 对 SS-2022 槽自动等价（SS-2022 槽由协议本身决定只出 TCP 节点）。
+- `LINK_FP` 只影响 `links.txt`；`provider.yaml` / `config.yaml` 仍写 `client-fingerprint: chrome`。
+- `HY_LISTEN="::"` 需要落地机有公网 IPv6；入口机 `EXIT<n>_SERVER` 写 IPv6 字面量、`SNI` 写域名。
+</details>
+
 ---
 
 ### 📄 开源许可证
@@ -460,7 +474,7 @@ SUB_ENTRIES="CN2-US=rscn2.example.net 4837-US=rs4837.example.net FlawlessNode-US
 
 ```bash
 bash -n simple-box.sh            # 语法
-bash test-regression.sh          # 全量回归（384 条，普通用户即可）
+bash test-regression.sh          # 全量回归（普通用户即可）
 ```
 
 套件全部在 `mktemp` 沙箱里跑、系统命令有桩，不需要 root；`simple-box.sh` 的 EUID 检查只在真正执行时生效。`.github/workflows/ci.yml` 在每次 push / PR 跑同样的两件事（静态检查 + 全量回归）。

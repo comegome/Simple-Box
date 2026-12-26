@@ -1254,7 +1254,7 @@ print_io_status() {
         exit_slot_env "$n"
         # 所有槽共用主入站：显示真实监听端口，不再显示已废弃的每槽入口端口
         ep=""
-        if [[ "$SE_TYPE" == "ss2022" ]]; then
+        if [[ "$SE_TYPE" == "ss2022" || "$SE_TCP_ONLY" == "true" ]]; then
             set_has "vless-reality-in" && ep="TCP ${VL_PORT:-443}"
         else
             set_has "vless-reality-in" && ep="TCP ${VL_PORT:-443}"
@@ -1355,12 +1355,9 @@ validate_sub_entries() {
         if [[ "$addr" == *:* ]]; then
             host="${addr%:*}"; port="${addr##*:}"
             [[ "$port" =~ ^[0-9]+$ ]] || return 1
-            (( port >= 1 && port <= 65535 )) || return 1
+            (( 10#$port >= 1 && 10#$port <= 65535 )) || return 1
         fi
-        if [[ ! "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$ ]] \
-           && [[ ! "$host" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-            return 1
-        fi
+        valid_host_or_ip "$host" || return 1
     done
     return 0
 }
@@ -1837,13 +1834,22 @@ def build_config(env, cert_dir=DEFAULT_CERT_DIR):
 
 
 def is_ip(s):
-    return bool(re.match(r"^[0-9]{1,3}(\.[0-9]{1,3}){3}$", s or ""))
+    if not re.match(r"^[0-9]{1,3}(\.[0-9]{1,3}){3}$", s or ""):
+        return False
+    return all(int(o) <= 255 for o in s.split("."))
 
 
 ENTRY_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 ENTRY_HOST_RE = re.compile(
-    r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
-    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*|(?:[0-9]{1,3}\.){3}[0-9]{1,3})$")
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$")
+
+
+def valid_entry_host(h):
+    """与 bash 的 valid_host_or_ip 同口径：IPv4 形状按 is_ipv4（八位组 <=255），否则主机名。"""
+    if re.match(r"^([0-9]{1,3}\.){3}[0-9]{1,3}$", h or ""):
+        return is_ip(h)
+    return bool(ENTRY_HOST_RE.match(h or ""))
 
 
 def parse_entries(env):
@@ -1869,7 +1875,7 @@ def parse_entries(env):
             if not ps.isdigit() or not (1 <= int(ps) <= 65535):
                 raise SystemExit(f"SUB_ENTRIES 端口非法: {tok!r}")
             port = int(ps)
-        if not ENTRY_HOST_RE.match(host):
+        if not valid_entry_host(host):
             raise SystemExit(f"SUB_ENTRIES 地址非法: {tok!r}")
         seen.add(label)
         out.append((label, host, port))
@@ -2001,7 +2007,9 @@ def render_subscriptions(env, web_root, template_path):
             if bp == p:
                 body += f'      - "{bname}"\n'
         for n, s in slots:
-            if s.get("TCP_ONLY") == "true" and p != "reality":
+            # 与 proxies 段同一判据：ss2022 / TCP_ONLY 槽只出 Reality 节点，
+            # 漏了会让 config.yaml 的 proxy-groups 引用不存在的节点（Mihomo 导入直接失败）。
+            if p not in slot_protos(env, s):
                 continue
             body += f'      - "{prefix}-{PROTO_LABEL[p]}-{s["LABEL"]}"\n'
     body += '      - "DIRECT"\n'
@@ -2126,7 +2134,7 @@ state_overlay_args() {
     local v n f
     for v in PROTO_SET VL_PORT VL_SNI VL_UUID VL_PRIVKEY VL_PUBKEY VL_SHORTID \
              HY_PORT HY_PASS HY_DOMAIN CONNECT_HOST NODE_PREFIX SERVER_IP CERT_MODE \
-             DIRECT_SUFFIXES SUB_TOKEN EXIT_SLOTS_MAX OUTBOUND_STRATEGY LINK_FP SUB_ENTRIES; do
+             DIRECT_SUFFIXES SUB_TOKEN EXIT_SLOTS_MAX OUTBOUND_STRATEGY LINK_FP SUB_ENTRIES HY_LISTEN; do
         [[ -n "${!v+x}" ]] && printf '%s=%s\n' "$v" "${!v:-}"
     done
     for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
@@ -3183,7 +3191,7 @@ exit_type_label() {
 exit_slot_env() {
     local n="${1:-1}" _v _type=""
     SE_TYPE="none"; SE_METHOD="$EXIT_SS_METHOD"; SE_SERVER=""; SE_PORT=""; SE_SNI=""; SE_SKIP="false"
-    SE_LABEL="SG"; SE_PASS=""; SE_UUID=""; SE_PW=""
+    SE_LABEL="SG"; SE_PASS=""; SE_UUID=""; SE_PW=""; SE_TCP_ONLY=""
     _v="EXIT${n}_TYPE";      _type="${!_v:-}"
     _v="EXIT${n}_METHOD";    [[ -n "${!_v:-}" ]] && SE_METHOD="${!_v}"
     _v="EXIT${n}_SERVER";    SE_SERVER="${!_v:-}"
@@ -3192,6 +3200,7 @@ exit_slot_env() {
     _v="EXIT${n}_SNI";       SE_SNI="${!_v:-}"
     _v="EXIT${n}_SKIP_CERT"; SE_SKIP="${!_v:-false}"
     _v="EXIT${n}_LABEL";     SE_LABEL="${!_v:-EXIT${n}}"
+    _v="EXIT${n}_TCP_ONLY";  SE_TCP_ONLY="${!_v:-}"
     if [[ -n "$SE_SERVER" ]]; then
         SE_TYPE="$(exit_type_canon "${_type:-hy2}")"
     fi
@@ -4317,7 +4326,7 @@ exit_detail() {
         _any=1
         _res=$(timeout 2 getent ahostsv4 "$SE_SERVER" 2>/dev/null | awk '{print $1; exit}')
         echo -e " 出口 ${n}: ${CYAN}[$(exit_type_label "$SE_TYPE")]${PLAIN} → ${SE_SERVER}:${SE_PORT}${_res:+  (${_res})}"
-        if [[ "$SE_TYPE" == "ss2022" ]]; then
+        if [[ "$SE_TYPE" == "ss2022" || "$SE_TCP_ONLY" == "true" ]]; then
             echo -e "   入口: 共享主端口 TCP ${VL_PORT:-443}（user: exit${n}，仅 Reality）"
         else
             echo -e "   入口: 共享主端口 TCP ${VL_PORT:-443} / UDP ${HY_PORT:-8443}（user: exit${n}）"
@@ -4602,8 +4611,12 @@ menu_exit() {
             exit_slot_env "$n"
             _any=1
             _pname="$(exit_type_label "$SE_TYPE")"
+            local _entry="TCP ${VL_PORT:-443}/UDP ${HY_PORT:-8443}"
+            if [[ "$SE_TYPE" == "ss2022" || "$SE_TCP_ONLY" == "true" ]]; then
+                _entry="TCP ${VL_PORT:-443}"
+            fi
             printf '   %-3s%-12s%-28s%-16s%s\n' "$n" "$_pname" "${SE_SERVER}:${SE_PORT}" \
-                "TCP ${VL_PORT:-443}/UDP ${HY_PORT:-8443}" "$SE_LABEL"
+                "$_entry" "$SE_LABEL"
         done
         [[ "$_any" == "1" ]] || echo -e "   ${GRAY}（未配置出站，全部走直连）${PLAIN}"
         echo -e "${GRAY}------------------------------------------------${PLAIN}"

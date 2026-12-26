@@ -3441,6 +3441,87 @@ _s543=$( ( source "$TARGET" >/dev/null 2>&1
     || bad "54.3 exit_save_slot 未保存 SS-2022 字段" "$_s543"
 rm -f "$_e54"
 
+# 54.4 config.yaml 的 proxy-groups 只能引用 proxies 里存在的节点（ss2022 / TCP_ONLY 槽不产生 UDP 节点）
+_sb54b=$(mktemp -d)
+cat > "$_sb54b/env.conf" <<'EOF'
+NODE_PREFIX="T"
+SERVER_IP="203.0.113.11"
+VL_PORT="443"
+VL_SNI="gh.example.com"
+VL_UUID="11111111-1111-1111-1111-111111111111"
+VL_PRIVKEY="K"
+VL_PUBKEY="P"
+VL_SHORTID="ab"
+HY_PORT="8443"
+HY_PASS="hpass"
+HY_DOMAIN=""
+CONNECT_HOST="203.0.113.11"
+SUB_PORT="8444"
+SUB_TOKEN="tok54b"
+CERT_MODE="selfsigned"
+PROTO_SET="reality hy2"
+EXIT_SLOTS_MAX="5"
+EXIT1_TYPE="ss2022"
+EXIT1_METHOD="2022-blake3-aes-128-gcm"
+EXIT1_SERVER="ss.example.com"
+EXIT1_PORT="443"
+EXIT1_PASS="sspass"
+EXIT1_SNI=""
+EXIT1_SKIP_CERT="false"
+EXIT1_LABEL="SS1"
+EXIT1_VL_UUID="22222222-2222-2222-2222-222222222222"
+EXIT1_HY_PW=""
+EXIT1_TCP_ONLY=""
+EXIT2_TYPE="hy2"
+EXIT2_SERVER="hy.example.com"
+EXIT2_PORT="8443"
+EXIT2_PASS="p2"
+EXIT2_SNI="hy.example.com"
+EXIT2_SKIP_CERT="false"
+EXIT2_LABEL="T2"
+EXIT2_VL_UUID="33333333-3333-3333-3333-333333333333"
+EXIT2_HY_PW=""
+EXIT2_TCP_ONLY="true"
+EOF
+( source "$TARGET" >/dev/null 2>&1
+  for _v in $(compgen -v 'EXIT' | grep -E '^EXIT[0-9]'); do unset "$_v"; done
+  unset VL_PORT VL_SNI VL_UUID VL_PRIVKEY VL_PUBKEY VL_SHORTID HY_PORT HY_PASS HY_DOMAIN HY_LISTEN PROTO_SET
+  unset CERT_MODE CONNECT_HOST NODE_PREFIX SERVER_IP SUB_TOKEN SUB_PORT DIRECT_SUFFIXES RENDER_WEB
+  unset OUTBOUND_STRATEGY LINK_FP SUB_ENTRIES
+  ENV_FILE="$_sb54b/env.conf"; CONF_FILE="$_sb54b/config.json"; TEMPLATE_FILE="$PWD/tests/golden/template.yaml"
+  CERT_DIR="$_sb54b/cert"; RENDER_WEB="$_sb54b/web"; render_env ) >/dev/null 2>&1
+_ok54b=$(python3 - "$_sb54b" <<'PY'
+import pathlib, re, sys
+d = pathlib.Path(sys.argv[1])
+cfg = next((d / "web").glob("*/config.yaml")).read_text()
+proxies = set(re.findall(r'^  - name: "([^"]+)"', cfg.split("\nproxy-groups:")[0], re.M))
+grp = cfg.split("\nproxy-groups:")[1]
+refs = re.findall(r'^      - "([^"]+)"', grp, re.M)
+missing = [r for r in refs if r != "DIRECT" and r not in proxies]
+bad_udp = [r for r in refs if r in ("T-UDP-SS1", "T-UDP-T2")]
+print("ok" if not missing and not bad_udp and "T-TCP-SS1" in refs and "T-TCP-T2" in refs
+      else f"fail missing={missing} bad_udp={bad_udp} refs={refs}")
+PY
+)
+[[ "$_ok54b" == "ok" ]] && ok "54.4 proxy-groups 引用的节点都存在于 proxies（ss2022 / TCP_ONLY 槽）" \
+    || bad "54.4 config.yaml 分组引用了不存在的节点" "$_ok54b"
+rm -rf "$_sb54b"
+
+# 54.5 HY_LISTEN 在内存里直接 render_env 也生效（必须在 state_overlay_args 白名单里）
+_sb54c=$(mktemp -d)
+cp "$SCRIPT_DIR/tests/golden/env.conf" "$_sb54c/env.conf"
+( source "$TARGET" >/dev/null 2>&1
+  ENV_FILE="$_sb54c/env.conf"; CONF_FILE="$_sb54c/config.json"; TEMPLATE_FILE="$PWD/tests/golden/template.yaml"
+  CERT_DIR="/etc/sing-box/cert"
+  unset $(compgen -v EXIT) 2>/dev/null || true
+  unset VL_PORT VL_SNI VL_UUID VL_PRIVKEY VL_PUBKEY VL_SHORTID HY_PORT HY_PASS HY_DOMAIN PROTO_SET CERT_MODE CONNECT_HOST NODE_PREFIX SERVER_IP SUB_TOKEN SUB_PORT DIRECT_SUFFIXES RENDER_WEB OUTBOUND_STRATEGY LINK_FP SUB_ENTRIES
+  HY_LISTEN="::"
+  render_env ) >/dev/null 2>&1
+_ok54c=$(python3 -c "import json;d=json.load(open('$_sb54c/config.json'));print([i for i in d['inbounds'] if i['tag']=='hy2-in'][0]['listen'])" 2>/dev/null)
+[[ "$_ok54c" == "::" ]] && ok "54.5 HY_LISTEN 内存值经 render_env 生效" \
+    || bad "54.5 HY_LISTEN 未进 state_overlay_args，内存值不生效" "$_ok54c"
+rm -rf "$_sb54c"
+
 group "55. 多入口节点（SUB_ENTRIES）"
 
 G55="$TMPD/g55"; mkdir -p "$G55/web"
@@ -3556,7 +3637,7 @@ PY
 
 # 55.5 非法 SUB_ENTRIES：渲染器必须失败（不产出半截配置）
 _r55bad=0
-for _v in "BAD" "L=h:70000" "L=h:0" "L=h:abc" "A=h1 A=h2" "L=bad_host!" "=h" "L=a=b"; do
+for _v in "BAD" "L=h:70000" "L=h:0" "L=h:abc" "A=h1 A=h2" "L=bad_host!" "=h" "L=a=b" "L=999.999.999.999"; do
     _mk55 "$_v"
     if _render55; then
         _r55bad=1
@@ -3566,13 +3647,14 @@ done
 [[ $_r55bad -eq 0 ]] && ok "55.5 非法 SUB_ENTRIES 全部被渲染器拒绝"
 
 # 55.6 bash validate_sub_entries 与渲染器同口径
-if validate_sub_entries "$_ENT55" && validate_sub_entries "" && validate_sub_entries "A=1.2.3.4:443"; then
+if validate_sub_entries "$_ENT55" && validate_sub_entries "" && validate_sub_entries "A=1.2.3.4:443" \
+   && validate_sub_entries "A=h:08443"; then
     ok "55.6 合法 SUB_ENTRIES 通过校验"
 else
     bad "55.6 合法 SUB_ENTRIES 被拒"
 fi
 _r55vb=0
-for _v in "BAD" "L=h:70000" "A=h1 A=h2" "L=bad_host!" "L=[::1]:443"; do
+for _v in "BAD" "L=h:70000" "A=h1 A=h2" "L=bad_host!" "L=[::1]:443" "L=999.999.999.999"; do
     if validate_sub_entries "$_v"; then _r55vb=1; bad "55.6 非法 SUB_ENTRIES 通过校验: $_v"; fi
 done
 [[ $_r55vb -eq 0 ]] && ok "55.6 非法 SUB_ENTRIES 被 bash 校验拒绝"

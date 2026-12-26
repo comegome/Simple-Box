@@ -1399,15 +1399,6 @@ _cs=$(clean_suffixes "example.com bad!! corp.net" 2>/dev/null)
 [[ "$_cs" == "example.com corp.net" ]] && ok "25.3 clean_suffixes 过滤非法项" || bad "25.3 清洗结果异常: ${_cs}"
 [[ -z "$(clean_suffixes '' 2>/dev/null)" ]] && ok "25.4 空输入返回空串" || bad "25.4 空输入未返回空"
 
-# 25.5/25.6 node_port：直连取主端口、出口取链式端口，协议停用时为空
-vl_port=443; hy_port=8443
-[[ "$(node_port reality direct)" == "443" && "$(node_port hy2 exit)" == "8443" ]] \
-    && ok "25.5 node_port 直连/出口取值正确" || bad "25.5 node_port 取值错误"
-vl_port=""; hy_port=""
-[[ -z "$(node_port reality direct)" && -z "$(node_port hy2 exit)" ]] \
-    && ok "25.6 协议停用（端口空）时返回空" || bad "25.6 停用仍返回端口"
-vl_port=443; hy_port=8443
-
 # 25.7 订阅生成只保留一处「取端口 + 发节点」的遍历
 _cnt=$(grep -c 'for n, s in env.active_slots()' "$TARGET")
 [[ "$_cnt" -eq 3 ]] && ok "25.7 渲染器槽位遍历点收敛为 3 处（两个入站 + 出站）" \
@@ -2659,6 +2650,18 @@ rm -rf "$_sb45"
 
 group "46. 多 user 出口（一个端口 N 个 user + auth_user 路由）"
 
+# 测试侧从 env 回填内存里的槽位字段（生产代码里的 hydrate_exit_vars 已删除）
+hydrate46() {
+    local n f k cur
+    for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
+        for f in TYPE METHOD SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
+            k="EXIT${n}_${f}"; cur="${!k:-}"
+            [[ -n "$cur" ]] && continue
+            printf -v "$k" '%s' "$(env_get_kv "$k" 2>/dev/null || true)"
+        done
+    done
+}
+
 # 46 组：把槽位状态写成一份真实 env（新契约：渲染器只读 env 文件）
 mk46env() {
     python3 - "$1" <<'PYEOF'
@@ -2769,7 +2772,7 @@ rm -f "$_env46"
 (
   CONF_FILE="$SB46/cfg.json"; ENV_FILE="$SB46/env46b.conf"
   for _v in $(compgen -v 'EXIT' | grep -E '^EXIT[0-9]'); do unset "$_v"; done
-  mk46env "$ENV_FILE"; hydrate_exit_vars
+  mk46env "$ENV_FILE"; hydrate46
   node_prefix="SB"; server_ip="203.0.113.11"; vl_port=443; hy_port=8443
   user_uuid="11111111-1111-1111-1111-111111111111"; vl_sni="gh.example.com"
   vl_pubkey="PBK"; vl_shortid="ab12cd34"; hy_password="hp"; CERT_MODE="domain"
@@ -2888,7 +2891,10 @@ mk46cfg "$_c46c"
 cat > "$SB46/t4612.sh" <<'EOS'
 source "$1"; ENV_FILE="$2"; CONF_FILE="$3"; CONF_DIR="$4"
 unset EXIT1_VL_UUID EXIT1_HY_PW
-hydrate_exit_vars
+for _n in $(seq 1 5); do for _f in TYPE METHOD SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
+  _k="EXIT${_n}_${_f}"; [ -n "${!_k:-}" ] && continue
+  printf -v "$_k" '%s' "$(env_get_kv "$_k" 2>/dev/null || true)"
+done; done
 apply_exit_config || { echo "apply-failed"; exit 2; }
 cfg=$(python3 -c "
 import json
@@ -3703,6 +3709,73 @@ if [[ $? -ne 0 && ! -f "$G55/bad.conf" ]]; then
 else
     bad "55.8 非法 SUB_ENTRIES 被写进 env.conf"
 fi
+
+group "56. 基础加固（ask 遮蔽 / exit_health_check）"
+
+# 56.1 ask 的输出变量即使叫 _in 也能拿到值（原先 local _in 遮蔽导致读空）
+_in=""
+ask "p: " _in <<< "hello"
+[[ "$_in" == "hello" ]] && ok "56.1 ask 写入调用方 _in" || bad "56.1 ask 未写入调用方 _in" "得到 '$_in'"
+
+# 56.2 ask_trim 的默认值分支与 _in 变量
+_in=""
+ask_trim "p: " "def" _in <<< ""
+[[ "$_in" == "def" ]] && ok "56.2 ask_trim 空输入回落到默认值（_in 输出）" || bad "56.2 ask_trim 默认值失效" "得到 '$_in'"
+_in=""
+ask_trim "p: " "def" _in <<< "  v  "
+[[ "$_in" == "v" ]] && ok "56.2b ask_trim 输出 trim 后的值" || bad "56.2b ask_trim 未 trim" "得到 '$_in'"
+
+# 56.3 confirm_yes 不污染调用方 _in
+_in="keep"
+if confirm_yes "?" <<< "n"; then bad "56.3 confirm_yes 对 n 返回真"; else
+    [[ "$_in" == "keep" ]] && ok "56.3 confirm_yes 不污染调用方 _in" || bad "56.3 confirm_yes 污染了 _in" "得到 '$_in'"
+fi
+
+# 56.4 exit_health_check 源码：无硬编码端口、无 /tmp/exitprobe.result、动态端口 + trap
+_ehc=$(awk '/^exit_health_check\(\) \{/,/^}/' "$TARGET")
+if grep -q '11080' <<<"$_ehc" || grep -q 'exitprobe.result' <<<"$_ehc"; then
+    bad "56.4 exit_health_check 仍引用 11080 或 /tmp/exitprobe.result"
+else
+    ok "56.4 exit_health_check 无硬编码端口与固定结果文件"
+fi
+if grep -q 's.getsockname()\[1\]' <<<"$_ehc" && grep -q "trap '" <<<"$_ehc"; then
+    ok "56.4b exit_health_check 动态申请端口且子 shell 内 trap 回收"
+else
+    bad "56.4b exit_health_check 缺动态端口或 trap 回收"
+fi
+
+# 56.5 三态返回码（0 命中 / 2 不一致 / 1 不通）与动态端口
+G56=$(mktemp -d)
+printf '{"outbounds":[{"type":"direct","tag":"exit-out"}]}\n' > "$G56/c.json"
+_r56=$( (
+  source "$TARGET" >/dev/null 2>&1
+  set +e
+  CONF_FILE="$G56/c.json"; EXIT1_SERVER="landing.example.com"; EXIT1_TYPE="hy2"; EXIT1_PORT="8443"; EXIT1_PASS="p"
+  unset EXIT1_HY_PW EXIT1_VL_UUID
+  sleep() { :; }
+  _args="$G56/args"
+  curl() { printf '%s\n' "$*" > "$_args"; printf '%s' "$CURL_OUT"; }
+  getent() { printf '%s host\n' "$GETENT_IP"; }
+  CURL_OUT="203.0.113.7"; GETENT_IP="203.0.113.7"; r=0; exit_health_check 1 >/dev/null 2>&1 || r=$?; echo "rc0=$r"
+  CURL_OUT="203.0.113.7"; GETENT_IP="203.0.113.8"; r=0; exit_health_check 1 >/dev/null 2>&1 || r=$?; echo "rc2=$r"
+  CURL_OUT="";            GETENT_IP="203.0.113.7"; r=0; exit_health_check 1 >/dev/null 2>&1 || r=$?; echo "rc1=$r"
+  echo "port=$(grep -oE '127\.0\.0\.1:[0-9]+' "$_args" | head -1)"
+  [[ -e /tmp/exitprobe.result ]] && echo resultfile=yes || echo resultfile=no
+) 2>/dev/null )
+if grep -q '^rc0=0$' <<<"$_r56" && grep -q '^rc2=2$' <<<"$_r56" && grep -q '^rc1=1$' <<<"$_r56"; then
+    ok "56.5 exit_health_check 保留 0/1/2 三态返回码"
+else
+    bad "56.5 exit_health_check 三态返回码异常" "$(tr '\n' ' ' <<<"$_r56")"
+fi
+_port56=$(sed -n 's/^port=127\.0\.0\.1://p' <<<"$_r56")
+if [[ -n "$_port56" && "$_port56" != "11080" ]]; then
+    ok "56.5b 探活端口动态分配（非 11080）"
+else
+    bad "56.5b 探活端口仍是固定值或未分配" "port=${_port56:-空}"
+fi
+grep -q '^resultfile=no$' <<<"$_r56" && ok "56.5c 不再写 /tmp/exitprobe.result" \
+    || bad "56.5c 仍写 /tmp/exitprobe.result"
+rm -rf "$G56"
 
 # ---------- 汇总 ----------
 printf '\n\033[1m================ 测试汇总 ================\033[0m\n'

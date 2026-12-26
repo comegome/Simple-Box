@@ -264,16 +264,16 @@ trim_string() {
 # 否则 read 一直失败、选项一直为空，会变成死循环。
 ASK_EOF=0
 ask() {
-    local _in=""
-    if read -r -p "$1" _in; then ASK_EOF=0; else _in=""; ASK_EOF=1; fi
-    printf -v "$2" '%s' "$_in"
+    local __simbo_in=""
+    if read -r -p "$1" __simbo_in; then ASK_EOF=0; else __simbo_in=""; ASK_EOF=1; fi
+    printf -v "$2" '%s' "$__simbo_in"
 }
 ask_trim() {
-    local _in=""
-    if read -r -p "$1" _in; then ASK_EOF=0; else _in=""; ASK_EOF=1; fi
-    printf -v "$3" '%s' "$(trim_string "${_in:-$2}")"
+    local __simbo_in=""
+    if read -r -p "$1" __simbo_in; then ASK_EOF=0; else __simbo_in=""; ASK_EOF=1; fi
+    printf -v "$3" '%s' "$(trim_string "${__simbo_in:-$2}")"
 }
-confirm_yes() { local _in=""; read -r -p "$1" _in || _in=""; [[ "${_in,,}" == y* ]]; }
+confirm_yes() { local __simbo_in=""; read -r -p "$1" __simbo_in || __simbo_in=""; [[ "${__simbo_in,,}" == y* ]]; }
 
 
 # 判断 CERT_DIR 中的证书是否确实签给指定域名（含有效期与公私钥配对校验）
@@ -1364,26 +1364,6 @@ validate_sub_entries() {
 
 proto_tag()   { case "$1" in reality) echo "vless-reality-in" ;; hy2) echo "hy2-in" ;; esac; }
 proto_human() { case "$1" in reality) echo "Reality" ;; hy2) echo "Hysteria2" ;; esac; }
-proto_label() { case "$1" in reality) echo "TCP" ;; hy2) echo "UDP" ;; esac; }
-
-# 取某协议在「直连 / 出口」两种形态下实际监听的端口；该形态未启用则输出空。
-# 第三个参数是槽位编号（缺省 1，字段名与历史一致）。
-node_port() {
-    local _p="$1" _shape="${2:-direct}" _slot="${3:-1}" _port="" _v
-    if [[ "$_shape" == "exit" ]]; then
-        # 多 user 模型：所有槽共用主入站端口，靠 uuid/密码区分槽位
-        case "$_p" in
-            reality) _port="${vl_port:-}" ;;
-            hy2)     _port="${hy_port:-}" ;;
-        esac
-    else
-        case "$_p" in
-            reality) _port="${vl_port:-}" ;;
-            hy2)     _port="${hy_port:-}" ;;
-        esac
-    fi
-    printf '%s' "$_port"
-}
 
 generate_full_client_config() {
     local domain_or_ip="${1:-}" token="${2:-}" node_prefix="${3:-}" server_ip="${4:-}"
@@ -3318,19 +3298,6 @@ apply_exit_config() {
     render_env
 }
 
-# hydrate_exit_vars：把 env 文件里已有、但内存为空的槽位字段补进内存。
-# 只填空值，不覆盖 —— 内存里有值说明正在编辑，编辑值优先。
-hydrate_exit_vars() {
-    [[ -n "${ENV_FILE:-}" && -f "$ENV_FILE" ]] || return 0
-    local n f k cur
-    for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
-        for f in TYPE METHOD SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
-            k="EXIT${n}_${f}"; cur="${!k:-}"
-            [[ -n "$cur" ]] && continue
-            printf -v "$k" '%s' "$(env_get_kv "$k" 2>/dev/null || true)"
-        done
-    done
-}
 
 # 把当前内存中的槽位字段写回 env.conf（未设置的变量不动）。
 persist_exit_vars() {
@@ -4004,10 +3971,12 @@ PY
 # 出口生效性自检：起临时 socks 走该槽的出口，看出口 IP 是否符合预期
 # 返回 0=正常 1=连不通 2=IP 不符
 exit_health_check() {
-    local n="${1:-1}" port=11080 tmp got want out_tag
+    local n="${1:-1}" tmp got want out_tag port
     out_tag="$(exit_slot_tag "$n" out)"
     exit_slot_env "$n"
-    tmp=$(mktemp /tmp/exitprobe.XXXXXX.json)
+    tmp=$(mktemp "${TMPDIR:-/tmp}/exitprobe.XXXXXX.json") || return 1
+    port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()' 2>/dev/null) || { rm -f "$tmp"; return 1; }
+    [[ "$port" =~ ^[0-9]+$ ]] || { rm -f "$tmp"; return 1; }
     python3 - "$CONF_FILE" "$tmp" "$port" "$out_tag" <<'PY' || { rm -f "$tmp"; return 1; }
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -4019,16 +3988,23 @@ cfg = {"log": {"level": "error"},
        "outbounds": out}
 json.dump(cfg, open(sys.argv[2], "w"))
 PY
-    /usr/local/bin/sing-box run -c "$tmp" >/dev/null 2>&1 &
-    local pid=$!
-    sleep 2
-    got=$(curl -s -m 15 --socks5-hostname "127.0.0.1:${port}" https://api.ipify.org 2>/dev/null || true)
-    kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -f "$tmp"
+    # 探活在子 shell 里跑：trap 保证任何中断/提前退出都回收临时进程与配置。
+    # 子 shell 退出码由 $( ) 带出，trap 里不写 exit，0/1/2 三态原样保留。
+    got=$( (
+        pid=""
+        trap '[[ -n "${pid:-}" ]] && kill "$pid" 2>/dev/null; rm -f "$tmp"' EXIT
+        /usr/local/bin/sing-box run -c "$tmp" >/dev/null 2>&1 &
+        pid=$!
+        sleep 2
+        curl -s -m 15 --socks5-hostname "127.0.0.1:${port}" https://api.ipify.org 2>/dev/null || true
+        kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; pid=""
+    ) )
+    rm -f "$tmp"
     [[ -n "$got" ]] || return 1
     want=$(getent hosts "${SE_SERVER:-}" | awk '{print $1}' | head -1)
     [[ -n "$want" ]] || return 0
     [[ "$got" == "$want" ]] && return 0
-    printf '%s %s\n' "$got" "$want" > /tmp/exitprobe.result
+    echo " 出口 IP 与落地不一致（探测端口 ${port}）：实际 ${got}，落地 ${want}" >&2
     return 2
 }
 

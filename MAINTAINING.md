@@ -270,6 +270,12 @@ grep -q "^${BBR_MARK}" "$BBR_CONF" || return 0   # 不是自己的，不动
 - **重写 env.conf 必须保留**：与 `DIRECT_SUFFIXES` / `OUTBOUND_STRATEGY` / `LINK_FP` 同一条「从旧文件捞回」路径，`+x` 判未定义（55.7 守）。
 - **不要再用「手工往 token 目录补节点」的做法**：那套在 `regen` 后必丢（rsisp 的 4837 / FlawlessNode 两条曾靠手补维护）。有多个入口就写 `SUB_ENTRIES`，重渲染一次三件套全由 env 派生。
 
+## 二十、基础加固约定（ask 输出变量 / 出口探活）
+
+- **`ask` / `ask_trim` / `confirm_yes` 的内部读入变量固定叫 `__simbo_in`**，不要改回 `_in`：bash 动态作用域下 `local _in` 会遮住调用方的同名变量，`printf -v "_in"` 写进的是函数自己的 local，调用方永远拿到空值。输出变量名由调用方决定，函数内部不得复用任何常见短名。
+- **`exit_health_check` 的探活端口动态申请（`bind(("127.0.0.1", 0))`），不再写死 11080**；临时 sing-box 在子 shell 内启动，`trap ... EXIT` 负责 kill + 删临时配置。**trap 里不能写 `exit 0`**：`report_exit_health` 依赖 0/1/2 三态（命中 / 连不通 / 出口 IP 不一致），子 shell 退出码就是函数返回值。不再写 `/tmp/exitprobe.result`（从未有读取方），不一致原因直接打到 stderr。
+- 死函数（`proto_label`、Bash 版 `node_port`、`hydrate_exit_vars`）已删；测试里需要回填槽位内存态时用测试文件内的 `hydrate46` 辅助函数，不要在生产脚本里复活它们。
+
 ## 验证清单
 
 改完跑仓库里的套件，这是唯一一套（旧的 `/tmp/r22.sh`、`r23b.sh`、`final_verify.sh` 已废弃并删除）：

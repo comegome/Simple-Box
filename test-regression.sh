@@ -178,7 +178,7 @@ else
     ok "6.4 无沿用旧 Token 的残留代码"
 fi
 # 6.5 重装后清理所有非当前 token 的订阅目录（含历史孤儿目录）
-grep -q 'find "\$WEB_DIR" -mindepth 1 -maxdepth 1 -type d ! -name "\$sub_token" -exec rm -rf {} +' "$TARGET" \
+grep -q 'find "\$WEB_DIR" -mindepth 1 -maxdepth 1 -type d ! -name "\$d_sub_token" -exec rm -rf {} +' "$TARGET" \
     && ok "6.5 重装清理非当前 Token 的订阅目录" \
     || bad "6.5 缺少旧订阅目录清理（重装会堆积）"
 # 6.6 凭证仍然每次重装都重新生成
@@ -965,10 +965,10 @@ fi
 
 # 16.6 PROTO_SET 落库并规范成注册表顺序
 ( ENV_FILE="$SB16/env2.conf"
-  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=site.example.com
-  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
-  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok16
-  hy_domain=""; target_host=203.0.113.11
+  NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=site.example.com
+  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok16
+  HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   PROTO_SET="hy2 reality"; write_env_config 2>/dev/null
 )
 grep -qx 'PROTO_SET="reality hy2"' "$SB16/env2.conf" 2>/dev/null \
@@ -977,10 +977,10 @@ grep -qx 'PROTO_SET="reality hy2"' "$SB16/env2.conf" 2>/dev/null \
 
 # 16.7 非法集合（含未知协议名）拒绝写 env，不留半套配置
 ( ENV_FILE="$SB16/env3.conf"
-  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=site.example.com
-  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
-  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok16
-  hy_domain=""; target_host=203.0.113.11
+  NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=site.example.com
+  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok16
+  HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   PROTO_SET="reality vless"; write_env_config 2>/dev/null
 )
 [[ ! -f "$SB16/env3.conf" ]] && ok "16.7 非法 PROTO_SET 拒绝写 env" || bad "16.7 非法集合仍写入了 env"
@@ -1038,10 +1038,10 @@ _ports=$(python3 -c "import json;print(sorted(i['listen_port'] for i in json.loa
 # 17.4 订阅里出现 -SG 节点（由生成器直接产出，不再后处理）
 EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_LABEL="SG"
 VL_PORT=443; HY_PORT=8443; VL_SNI="gh.example.com"; SERVER_IP="203.0.113.11"
-user_uuid="11111111-1111-1111-1111-111111111111"; vl_pubkey="PBK17"; vl_shortid="ab12cd34"
-hy_password="hypass17"; CERT_MODE="domain"; node_prefix="FN"; token="tok17"
-domain_or_ip="fn.example.com"; vl_port=443; hy_port=8443
-hy_ports_display="8443"; server_ip="203.0.113.11"; vl_sni="gh.example.com"
+USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PUBKEY="PBK17"; VL_SHORTID="ab12cd34"
+HY_PASSWORD="hypass17"; CERT_MODE="domain"; NODE_PREFIX="FN"; token="tok17"
+domain_or_ip="fn.example.com"; VL_PORT=443; HY_PORT=8443
+hy_ports_display="8443"; SERVER_IP="203.0.113.11"; VL_SNI="gh.example.com"
 WEB_DIR="$SB17/web"; mkdir -p "$WEB_DIR/tok17"
 generate_full_client_config "fn.example.com" tok17 FN 203.0.113.11 443 \
   11111111-1111-1111-1111-111111111111 gh.example.com PBK17 ab12cd34 8443 8443 hypass17
@@ -1122,12 +1122,12 @@ else
     bad "15.22 sync_hy2_cert 仍有重复的证书查找逻辑"
 fi
 
-# 17.15 出口菜单进循环必须先解析分协议字段，否则显示成 "Hy2 → :"
+# 17.15 出口菜单直接读大写状态（不再有 sync 搬运），入口端口取自 VL_PORT/HY_PORT
 _body=$(awk '/^menu_exit\(\) \{/,/^\}/' "$TARGET")
-if grep -q 'sync_env_locals' <<<"$_body"; then
-    ok "17.15 出口菜单进入前解析出口字段"
+if grep -q 'VL_PORT:-443' <<<"$_body" && ! grep -q 'sync_env_locals' <<<"$_body"; then
+    ok "17.15 出口菜单直接读大写状态（VL_PORT/HY_PORT）"
 else
-    bad "17.15 出口菜单未解析字段（地址会显示为空）"
+    bad "17.15 出口菜单仍依赖小写搬运"
 fi
 
 # 17.14 四个端口都可设置：直连走协议参数，链式走出口设置
@@ -1443,33 +1443,76 @@ else
     bad "25.12 EOF 判断仍重复" "共 ${_dup_lines} 处"
 fi
 
-group "26. env 搬运收敛（set_env_scene）"
-# 26.1 write_env_config 强制非空的每个键，set_env_scene 都必须赋值，否则菜单会写回空串
-_scene=$(awk '/^set_env_scene\(\) \{/,/^}/' "$TARGET")
-_req=$(awk '/for v in node_prefix/,/hy_password sub_port sub_token/' "$TARGET")
-_missing=""
-for _k in node_prefix server_ip vl_port vl_sni user_uuid vl_privkey vl_pubkey vl_shortid hy_port hy_password sub_port sub_token; do
-    grep -qE "^    ${_k}=" <<<"$_scene" || _missing+=" ${_k}"
-done
-[[ -z "$_missing" ]] && ok "26.1 set_env_scene 覆盖 write_env_config 的全部必填字段" \
-    || bad "26.1 set_env_scene 缺字段:${_missing}"
+group "26. env 大写单轨（apply_env_defaults / write_env_config）"
 
-# 26.2 菜单里的三个写入分支不再各自搬运（regen_from_scope 是订阅作用域，另算）
+# 26.1 双轨搬运函数已删除
+_n=$(grep -c 'set_env_scene\|sync_env_locals' "$TARGET" || true)
+[[ "$_n" -eq 0 ]] && ok "26.1 已删除 set_env_scene / sync_env_locals 双轨搬运" \
+    || bad "26.1 仍存在双轨搬运" "共 ${_n} 处"
+
+# 26.2 菜单分支不再手工搬运 env 字段
 _menu=$(awk '/^menu_sub_module\(\) \{/,/^\}/' "$TARGET")
 _n=$(grep -c 'local server_ip="\$SERVER_IP"' <<<"$_menu")
 [[ "$_n" -eq 0 ]] && ok "26.2 菜单分支不再手工搬运 env 字段" || bad "26.2 仍有 ${_n} 处手工搬运"
 
-# 26.3 三条写入路径都改走 set_env_scene
-_n=$(grep -c 'set_env_scene' "$TARGET")
-[[ "$_n" -ge 4 ]] && ok "26.3 set_env_scene 定义 + 三处调用（共 ${_n} 处）" \
-    || bad "26.3 调用点不足" "共 ${_n} 处，应为 4"
+# 26.3 write_env_config 必填校验覆盖大写状态键
+_we=$(awk '/^write_env_config\(\) \{/,/^\}/' "$TARGET")
+_missing=""
+for _k in NODE_PREFIX VL_PORT VL_SNI VL_UUID VL_PRIVKEY VL_PUBKEY VL_SHORTID HY_PASS SUB_TOKEN; do
+    grep -q "$_k" <<<"$_we" || _missing+=" $_k"
+done
+[[ -z "$_missing" ]] && ok "26.3 write_env_config 必填校验覆盖大写状态键" \
+    || bad "26.3 缺必填键:${_missing}"
 
-# 26.4 HY_PASS 等敏感字段不得出现在报错文案里
-if grep -q 'hy_password="\${HY_PASS:-}"' "$TARGET"; then
-    ok "26.4 hy_password 从 HY_PASS 派生"
+G26=$(mktemp -d)
+
+# 26.4 缺必填键拒绝落盘，且不把 SERVER_IP 归一化写进全局
+_r26=$( ( source "$TARGET" >/dev/null 2>&1; set +e
+  ENV_FILE="$G26/a.conf"
+  NODE_PREFIX="SB"; CONNECT_HOST="203.0.113.11"; SERVER_IP="198.51.100.1"
+  VL_PORT="443"; VL_SNI="gh.example.com"; VL_UUID="11111111-1111-1111-1111-111111111111"
+  VL_PRIVKEY="K"; VL_PUBKEY="P"; VL_SHORTID="ab"; HY_PORT="8443"; HY_PASS="pw"
+  SUB_PORT="8444"; SUB_TOKEN="tok"
+  unset HY_PASS
+  r=0; write_env_config >/dev/null 2>&1 || r=$?
+  echo "rc=$r file=$([[ -f "$G26/a.conf" ]] && echo yes || echo no) server=$SERVER_IP"
+) 2>/dev/null )
+if grep -q '^rc=1 file=no server=198.51.100.1$' <<<"$_r26"; then
+    ok "26.4 缺必填键拒绝落盘且不污染全局"
 else
-    bad "26.4 hy_password 取值路径异常"
+    bad "26.4 缺必填键行为异常" "$_r26"
 fi
+
+# 26.5 内存 unset 的 EXIT 字段从旧 env 捞回，含 $ 的凭据不被二次转义
+G26B="$G26/b.conf"
+printf 'EXIT1_PASS="a\\$b"\nEXIT1_VL_UUID="u-1"\n' > "$G26B"
+( source "$TARGET" >/dev/null 2>&1; set +e
+  ENV_FILE="$G26B"
+  NODE_PREFIX="SB"; CONNECT_HOST="203.0.113.11"; SERVER_IP="203.0.113.11"
+  VL_PORT="443"; VL_SNI="gh.example.com"; VL_UUID="11111111-1111-1111-1111-111111111111"
+  VL_PRIVKEY="K"; VL_PUBKEY="P"; VL_SHORTID="ab"; HY_PORT="8443"; HY_PASS="pw"
+  SUB_PORT="8444"; SUB_TOKEN="tok"
+  unset EXIT1_PASS EXIT1_VL_UUID
+  write_env_config >/dev/null 2>&1
+)
+if grep -qxF 'EXIT1_PASS="a\$b"' "$G26B" && grep -qxF 'EXIT1_VL_UUID="u-1"' "$G26B"; then
+    ok "26.5 unset 的 EXIT 字段从旧 env 捞回且不二次转义"
+else
+    bad "26.5 EXIT 字段捞回/转义异常" "$(grep '^EXIT1_PASS=\|^EXIT1_VL_UUID=' "$G26B" | tr '\n' ' ')"
+fi
+
+# 26.6 load_env 读侧兜底：缺 TARGET_HOST 补 CONNECT_HOST；缺 HY_PORT 不凭空补 8443
+G26C="$G26/c.conf"
+printf 'CONNECT_HOST="203.0.113.11"\nSERVER_IP="203.0.113.11"\nNODE_PREFIX="SB"\nVL_PORT="443"\n' > "$G26C"
+_r26c=$( ( source "$TARGET" >/dev/null 2>&1; set +e
+  unset TARGET_HOST HY_PORT CONNECT_HOST SERVER_IP
+  ENV_FILE="$G26C"; ENV_LOADED=""; load_env
+  echo "t=$TARGET_HOST h=${HY_PORT:-<empty>}"
+) 2>/dev/null )
+[[ "$_r26c" == "t=203.0.113.11 h=<empty>" ]] \
+    && ok "26.6 load_env 只补 TARGET_HOST，不补 HY_PORT" \
+    || bad "26.6 load_env 默认兜底范围异常" "$_r26c"
+rm -rf "$G26"
 
 group "27. 协议集合是安装期常量"
 
@@ -1625,13 +1668,13 @@ grep -q 'exit_active_slots' <<<"$_io" && ok "30.5 面板按槽遍历" || bad "30
 _gf=$(awk '/^generate_full_client_config\(\) \{/,/^}/' "$TARGET" | sed '/^[[:space:]]*#/d')
 grep -q 'exit_active_slots' <<<"$_gf" && ok "30.5 策略组按槽遍历" || bad "30.5 策略组未按槽遍历"
 
-# 30.6 render_and_reload 里先 sync_env_locals，再 apply_exit_config
-_rr=$(awk '/^_render_and_reload\(\) \{/,/^}/' "$TARGET" | sed '/^[[:space:]]*#/d')
-_s=$(grep -n 'sync_env_locals' <<<"$_rr" | head -1 | cut -d: -f1)
-_a=$(grep -n 'apply_exit_config' <<<"$_rr" | head -1 | cut -d: -f1)
-[[ -n "$_s" && -n "$_a" && "$_s" -lt "$_a" ]] \
-    && ok "30.6 render_and_reload 先 sync 再追加中转" \
-    || bad "30.6 render_and_reload 缺少 sync_env_locals 前置"
+# 30.6 render_and_reload 直接以大写状态追加中转（不再有 sync_env_locals 搬运）
+_rr=$(awk '/^_render_and_reload\(\) \{/,/^\}/' "$TARGET" | sed '/^[[:space:]]*#/d')
+if grep -q 'apply_exit_config' <<<"$_rr" && ! grep -q 'sync_env_locals' <<<"$_rr"; then
+    ok "30.6 render_and_reload 直接消费大写状态并追加中转"
+else
+    bad "30.6 render_and_reload 仍依赖小写搬运"
+fi
 
 # 30.7 槽位上限常量存在且本版锁死为 1
 _max=$(grep -oP '^EXIT_SLOTS_MAX=\K[0-9]+' "$TARGET" | head -1)
@@ -1727,10 +1770,10 @@ _s1rule=$(sed -n 3p "$SB31/slot1only" 2>/dev/null || true)
     || bad "31.3 槽 2 为空仍产生多余结构" "$_s1 / $_s1o"
 
 ( ENV_FILE="$SB31/env2.conf"
-  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
-  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
-  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok31
-  hy_domain=""; target_host=203.0.113.11
+  NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
+  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok31
+  HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   unset EXIT2_SERVER EXIT2_PORT EXIT2_LABEL "" ""
   write_env_config 2>/dev/null || true
 )
@@ -1743,11 +1786,11 @@ fi
 
 # 31.4 桥接断言：入口端口有值但落点不完整时拒绝写 env
 ( ENV_FILE="$SB31/env3.conf"
-  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
-  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
-  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok31
+  NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
+  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok31
   EXIT2_SERVER="h2.example.com"; EXIT2_PORT=""; EXIT2_PASS=""
-  hy_domain=""; target_host=203.0.113.11
+  HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   write_env_config 2>/dev/null || true
 )
 if [[ ! -f "$SB31/env3.conf" ]]; then
@@ -1759,9 +1802,9 @@ fi
 # 31.4b 槽 3 / 槽 4 也写进 env（上限 4，落点字段按槽循环写出）
 (
   ENV_FILE="$SB31/env4.conf"
-  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
-  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
-  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok31
+  NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
+  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok31
   EXIT3_SERVER="tw1.example.com"; EXIT3_PORT=8443; EXIT3_PASS="p3"; EXIT3_SNI="tw1.example.com"
   EXIT3_LABEL="TW1"
   write_env_config 2>/dev/null || true
@@ -1799,9 +1842,9 @@ fi
   EXIT2_LABEL=""
   mk31cfg "$CONF_FILE"
   render_set "reality hy2"; apply_exit_config
-  node_prefix="SB"; server_ip="203.0.113.11"; vl_port=443; hy_port=8443
-  user_uuid="11111111-1111-1111-1111-111111111111"; vl_sni="gh.example.com"
-  vl_pubkey="PBK"; vl_shortid="ab12cd34"; hy_password="hp"; CERT_MODE="domain"
+  NODE_PREFIX="SB"; SERVER_IP="203.0.113.11"; VL_PORT=443; HY_PORT=8443
+  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_SNI="gh.example.com"
+  VL_PUBKEY="PBK"; VL_SHORTID="ab12cd34"; HY_PASSWORD="hp"; CERT_MODE="domain"
   WEB_DIR="$SB31/web"; mkdir -p "$WEB_DIR/tok31"
   generate_full_client_config "sb.example.com" tok31 SB 203.0.113.11 443 \
     "11111111-1111-1111-1111-111111111111" gh.example.com PBK ab12cd34 8443 8443 hp
@@ -1817,9 +1860,9 @@ fi
   EXIT2_SERVER="sl.example.com"; EXIT2_PORT="8443"; EXIT2_PASS="p2"; EXIT2_SNI="sl.example.com"
   EXIT2_LABEL="SL"
   mk31cfg "$CONF_FILE"; render_set "reality hy2"; apply_exit_config
-  node_prefix="SB"; server_ip="203.0.113.11"; vl_port=443; hy_port=8443
-  user_uuid="11111111-1111-1111-1111-111111111111"; vl_sni="gh.example.com"
-  vl_pubkey="PBK"; vl_shortid="ab12cd34"; hy_password="hp"; CERT_MODE="domain"
+  NODE_PREFIX="SB"; SERVER_IP="203.0.113.11"; VL_PORT=443; HY_PORT=8443
+  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_SNI="gh.example.com"
+  VL_PUBKEY="PBK"; VL_SHORTID="ab12cd34"; HY_PASSWORD="hp"; CERT_MODE="domain"
   WEB_DIR="$SB31/webB"; mkdir -p "$WEB_DIR/tok31b"
   generate_full_client_config "sb.example.com" tok31b SB 203.0.113.11 443 \
     "11111111-1111-1111-1111-111111111111" gh.example.com PBK ab12cd34 8443 8443 hp
@@ -1859,9 +1902,9 @@ fi
   EXIT2_LABEL="SL"
   mk31cfg "$CONF_FILE"
   render_set "reality hy2"; apply_exit_config
-  node_prefix="SB"; server_ip="203.0.113.11"; vl_port=443; hy_port=8443
-  user_uuid="11111111-1111-1111-1111-111111111111"; vl_sni="gh.example.com"
-  vl_pubkey="PBK"; vl_shortid="ab12cd34"; hy_password="hp"; CERT_MODE="domain"
+  NODE_PREFIX="SB"; SERVER_IP="203.0.113.11"; VL_PORT=443; HY_PORT=8443
+  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_SNI="gh.example.com"
+  VL_PUBKEY="PBK"; VL_SHORTID="ab12cd34"; HY_PASSWORD="hp"; CERT_MODE="domain"
   WEB_DIR="$SB31/web2"; mkdir -p "$WEB_DIR/tok32"
   generate_full_client_config "sb.example.com" tok32 SB 203.0.113.11 443 \
     "11111111-1111-1111-1111-111111111111" gh.example.com PBK ab12cd34 8443 8443 hp
@@ -2232,8 +2275,8 @@ fi
 SB38=$(mktemp -d)
 (
   CERT_MODE="domain"
-  node_prefix="SB"; server_ip="203.0.113.11"; vl_port=443; hy_port=8443
-  vl_sni="gh.example.com"; vl_pubkey="PBK"; vl_shortid="ab12cd34"; hy_password="hp"
+  NODE_PREFIX="SB"; SERVER_IP="203.0.113.11"; VL_PORT=443; HY_PORT=8443
+  VL_SNI="gh.example.com"; VL_PUBKEY="PBK"; VL_SHORTID="ab12cd34"; HY_PASSWORD="hp"
   WEB_DIR="$SB38/web"; mkdir -p "$WEB_DIR/tok38"
   generate_full_client_config "sb.example.com" tok38 SB 203.0.113.11 443 \
     "11111111-1111-1111-1111-111111111111" gh.example.com PBK ab12cd34 8443 hp
@@ -2245,8 +2288,8 @@ else
 fi
 (
   CERT_MODE="selfsigned"
-  node_prefix="SB"; server_ip="203.0.113.11"; vl_port=443; hy_port=8443
-  vl_sni="gh.example.com"; vl_pubkey="PBK"; vl_shortid="ab12cd34"; hy_password="hp"
+  NODE_PREFIX="SB"; SERVER_IP="203.0.113.11"; VL_PORT=443; HY_PORT=8443
+  VL_SNI="gh.example.com"; VL_PUBKEY="PBK"; VL_SHORTID="ab12cd34"; HY_PASSWORD="hp"
   WEB_DIR="$SB38/web2"; mkdir -p "$WEB_DIR/tok38"
   generate_full_client_config "203.0.113.11" tok38 SB 203.0.113.11 443 \
     "11111111-1111-1111-1111-111111111111" gh.example.com PBK ab12cd34 8443 hp
@@ -2290,7 +2333,7 @@ if [[ "$(classify_domain_input "ip" "203.0.113.11")" == "selfsigned" \
 else
     bad "38.10 字母 ip 或域名分类回归"
 fi
-if grep -Fq 'classify_domain_input "$hy_domain" "$server_ip"' "$TARGET"; then
+if grep -Fq 'classify_domain_input "$d_hy_domain" "$d_server_ip"' "$TARGET"; then
     ok "38.11 安装向导使用统一分类函数"
 else
     bad "38.11 安装向导未接分类函数"
@@ -2306,9 +2349,9 @@ else
     bad "39.1 安装流程没有读入既有凭据"
 fi
 
-if grep -q 'vl_privkey="\$keep_privkey"' <<<"$_inst39" \
-   && grep -q 'hy_password="\$keep_hypass"' <<<"$_inst39" \
-   && grep -q 'sub_token="\$keep_token"' <<<"$_inst39"; then
+if grep -q 'd_vl_privkey="\$keep_privkey"' <<<"$_inst39" \
+   && grep -q 'd_hy_password="\$keep_hypass"' <<<"$_inst39" \
+   && grep -q 'd_sub_token="\$keep_token"' <<<"$_inst39"; then
     ok "39.2 Reality / Hy2 / 订阅 token 三处都优先沿用"
 else
     bad "39.2 有凭据仍被无条件重新生成"
@@ -2320,7 +2363,7 @@ else
     bad "39.3 轮换不是显式选择"
 fi
 
-if grep -q 'type d ! -name "\$sub_token"' <<<"$_inst39"; then
+if grep -q 'type d ! -name "\$d_sub_token"' <<<"$_inst39"; then
     ok "39.4 只清理不属于当前 token 的订阅目录（沿用时不误删）"
 else
     bad "39.4 订阅目录清理规则变了"
@@ -2362,7 +2405,7 @@ else
     bad "40.4 非 Caddy 占用没有明确提示"
 fi
 
-if grep -q 'vl_sni="\$handover_domain"' <<<"$_inst40"; then
+if grep -q 'd_vl_sni="\$handover_domain"' <<<"$_inst40"; then
     ok "40.5 交接后伪装域名固定为被搬走的站点"
 else
     bad "40.5 交接后 SNI 仍可填成别的域名"
@@ -2773,9 +2816,9 @@ rm -f "$_env46"
   CONF_FILE="$SB46/cfg.json"; ENV_FILE="$SB46/env46b.conf"
   for _v in $(compgen -v 'EXIT' | grep -E '^EXIT[0-9]'); do unset "$_v"; done
   mk46env "$ENV_FILE"; hydrate46
-  node_prefix="SB"; server_ip="203.0.113.11"; vl_port=443; hy_port=8443
-  user_uuid="11111111-1111-1111-1111-111111111111"; vl_sni="gh.example.com"
-  vl_pubkey="PBK"; vl_shortid="ab12cd34"; hy_password="hp"; CERT_MODE="domain"
+  NODE_PREFIX="SB"; SERVER_IP="203.0.113.11"; VL_PORT=443; HY_PORT=8443
+  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_SNI="gh.example.com"
+  VL_PUBKEY="PBK"; VL_SHORTID="ab12cd34"; HY_PASSWORD="hp"; CERT_MODE="domain"
   WEB_DIR="$SB46/web"; mkdir -p "$WEB_DIR/tok46"
   generate_full_client_config "sb.example.com" tok46 SB 203.0.113.11 443 \
     "11111111-1111-1111-1111-111111111111" gh.example.com PBK ab12cd34 8443 8443 hp
@@ -2799,13 +2842,14 @@ else
 fi
 
 # 46.8 节点 server 必须等于安装期常量 CONNECT_HOST（不做域名优先/解析）
-_h8=$( ( source "$TARGET" >/dev/null 2>&1
+_h8=$( ( source "$TARGET" >/dev/null 2>&1; set +e
         SERVER_IP="198.51.100.9"; CONNECT_HOST="203.0.113.77"; TARGET_HOST="node.example.test"
-        sync_env_locals; echo "$server_ip" ) 2>/dev/null )
-if [[ "$_h8" == "203.0.113.77" ]]; then
+        apply_env_defaults; echo "$CONNECT_HOST" ) 2>/dev/null )
+_h8b=$(awk '/^regen_subscription\(\) \{/,/^\}/' "$TARGET" | grep -c 'CONNECT_HOST:-\${SERVER_IP:-}' || true)
+if [[ "$_h8" == "203.0.113.77" && "$_h8b" -ge 1 ]]; then
     ok "46.8 server 取自 CONNECT_HOST（不理会 TARGET_HOST）"
 else
-    bad "46.8 server 没有取自 CONNECT_HOST" "$_h8"
+    bad "46.8 server 没有取自 CONNECT_HOST" "$_h8 / $_h8b"
 fi
 
 # 46.9 skip-cert-verify 由安装期常量 CERT_MODE 派生
@@ -3134,10 +3178,10 @@ fi
 grep -q 'OUTBOUND_STRATEGY="prefer_ipv6"' "$G51/env.conf" 2>/dev/null || printf 'OUTBOUND_STRATEGY="prefer_ipv6"\n' >> "$G51/env.conf"
 ( ENV_FILE="$G51/env.conf"
   unset OUTBOUND_STRATEGY
-  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
-  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
-  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok51
-  hy_domain=""; target_host=203.0.113.11
+  NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
+  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok51
+  HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   write_env_config 2>/dev/null || true
 )
 if grep -qx 'OUTBOUND_STRATEGY="prefer_ipv6"' "$G51/env.conf"; then
@@ -3149,10 +3193,10 @@ fi
 # 51.6 write_env_config 拒绝非法值
 ( ENV_FILE="$G51/bad.conf"
   OUTBOUND_STRATEGY="bogus_value"
-  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
-  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
-  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok51
-  hy_domain=""; target_host=203.0.113.11
+  NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
+  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok51
+  HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   write_env_config 2>/dev/null
 )
 if [[ $? -ne 0 && ! -f "$G51/bad.conf" ]]; then
@@ -3176,10 +3220,10 @@ cp "$SCRIPT_DIR/tests/golden/env.conf" "$G51B"
 printf 'OUTBOUND_STRATEGY="prefer_ipv6"\n' >> "$G51B"
 ( ENV_FILE="$G51B"
   OUTBOUND_STRATEGY=""
-  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
-  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
-  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok51
-  hy_domain=""; target_host=203.0.113.11
+  NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
+  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok51
+  HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   write_env_config 2>/dev/null || true
 )
 _got518=$(grep '^OUTBOUND_STRATEGY=' "$G51B" | head -1)
@@ -3202,10 +3246,10 @@ sed -i 's|^DIRECT_SUFFIXES=.*|DIRECT_SUFFIXES="derp.example.com pane.example.com
 grep -q '^DIRECT_SUFFIXES="derp.example.com pane.example.com"$' "$G52/clear.conf" || printf 'DIRECT_SUFFIXES="derp.example.com pane.example.com"\n' >> "$G52/clear.conf"
 ( ENV_FILE="$G52/clear.conf"
   DIRECT_SUFFIXES=""
-  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
-  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
-  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok52
-  hy_domain=""; target_host=203.0.113.11
+  NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
+  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok52
+  HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   write_env_config 2>/dev/null || true
 )
 _got521=$(grep '^DIRECT_SUFFIXES=' "$G52/clear.conf" | head -1)
@@ -3222,10 +3266,10 @@ sed -i 's|^DIRECT_SUFFIXES=.*|DIRECT_SUFFIXES="derp.example.com"|' "$G52/keep.co
 grep -q '^DIRECT_SUFFIXES="derp.example.com"$' "$G52/keep.conf" || printf 'DIRECT_SUFFIXES="derp.example.com"\n' >> "$G52/keep.conf"
 ( ENV_FILE="$G52/keep.conf"
   unset DIRECT_SUFFIXES
-  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
-  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
-  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok52
-  hy_domain=""; target_host=203.0.113.11
+  NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
+  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok52
+  HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   write_env_config 2>/dev/null || true
 )
 _got522=$(grep '^DIRECT_SUFFIXES=' "$G52/keep.conf" | head -1)
@@ -3670,10 +3714,10 @@ G55W="$G55/w.conf"; cp "$SCRIPT_DIR/tests/golden/env.conf" "$G55W"
 printf 'SUB_ENTRIES="%s"\n' "$_ENT55" >> "$G55W"
 ( ENV_FILE="$G55W"
   unset SUB_ENTRIES
-  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
-  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
-  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok55
-  hy_domain=""; target_host=203.0.113.11
+  NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
+  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok55
+  HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   write_env_config 2>/dev/null || true
 )
 if grep -qxF "SUB_ENTRIES=\"$_ENT55\"" "$G55W"; then
@@ -3683,10 +3727,10 @@ else
 fi
 ( ENV_FILE="$G55W"
   SUB_ENTRIES=""
-  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
-  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
-  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok55
-  hy_domain=""; target_host=203.0.113.11
+  NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
+  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok55
+  HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   write_env_config 2>/dev/null || true
 )
 if grep -qx 'SUB_ENTRIES=""' "$G55W"; then
@@ -3698,10 +3742,10 @@ fi
 # 55.8 write_env_config 拒绝非法 SUB_ENTRIES 且不落盘
 ( ENV_FILE="$G55/bad.conf"
   SUB_ENTRIES="BAD"
-  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
-  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
-  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok55
-  hy_domain=""; target_host=203.0.113.11
+  NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
+  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok55
+  HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   write_env_config 2>/dev/null
 )
 if [[ $? -ne 0 && ! -f "$G55/bad.conf" ]]; then
@@ -3747,6 +3791,7 @@ fi
 # 56.5 三态返回码（0 命中 / 2 不一致 / 1 不通）与动态端口
 G56=$(mktemp -d)
 printf '{"outbounds":[{"type":"direct","tag":"exit-out"}]}\n' > "$G56/c.json"
+rm -f /tmp/exitprobe.result
 _r56=$( (
   source "$TARGET" >/dev/null 2>&1
   set +e

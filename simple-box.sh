@@ -30,7 +30,15 @@ load_env() {
     # 写成 if 条件：env.conf 末条命令失败也不会在 set -e 下把调用方带走，
     # 调用处因此不需要 set +e / set -e 包裹（原先 9 处已删）。
     if . "$ENV_FILE"; then :; fi
+    apply_env_defaults
     ENV_LOADED=1
+}
+
+# 读侧最小兜底：只补渲染/订阅路径真正依赖的两个键，不写盘、不改 SERVER_IP。
+# 不做 HY_PORT/SUB_PORT/CERT_MODE 兜底：老 env 缺这些键时保持「空 = 未配置」的旧语义。
+apply_env_defaults() {
+    CONNECT_HOST="${CONNECT_HOST:-${SERVER_IP:-}}"
+    TARGET_HOST="${TARGET_HOST:-$CONNECT_HOST}"
 }
 TEMPLATE_FILE="${CONF_DIR}/template.yaml"
 
@@ -1226,7 +1234,6 @@ EOF
 # 面板：入站/出站固定四行（槽位不随状态跳动）
 print_io_status() {
     local st
-    sync_env_locals   # env 存分协议字段，这里解析成当前生效的一组
 
     # ---- 入站（两个协议固定占位）----
     for _p in $PROTOCOLS; do
@@ -1301,15 +1308,16 @@ clean_suffixes() {
 # 参数错位只可能发生在这里一处，调用点全部是单行。
 #   $1 可选：指定 token（token 轮换时传新值），缺省用调用方的 $sub_token
 regen_subscription() {
-    local _token="${1:-${sub_token:-}}"
+    local _token="${1:-${SUB_TOKEN:-}}"
     # 端口存在 ≠ 协议启用：以 config.json 里的 inbound 为准，
     # 否则停用协议后任何一次重建都会把它又写回订阅。
-    set_has "vless-reality-in" || vl_port=""
-    set_has "hy2-in" || hy_port=""
+    local _vl_port="${VL_PORT:-}" _hy_port="${HY_PORT:-}"
+    set_has "vless-reality-in" || _vl_port=""
+    set_has "hy2-in" || _hy_port=""
     generate_full_client_config \
-        "${target_host:-}" "$_token" "${node_prefix:-}" "${server_ip:-}" \
-        "${vl_port:-}" "${user_uuid:-}" "${vl_sni:-}" "${vl_pubkey:-}" "${vl_shortid:-}" \
-        "${hy_port:-}" "${hy_password:-}"
+        "${TARGET_HOST:-${CONNECT_HOST:-${SERVER_IP:-}}}" "$_token" "${NODE_PREFIX:-}" "${CONNECT_HOST:-${SERVER_IP:-}}" \
+        "$_vl_port" "${VL_UUID:-}" "${VL_SNI:-}" "${VL_PUBKEY:-}" "${VL_SHORTID:-}" \
+        "$_hy_port" "${HY_PASS:-}"
 }
 
 # 组装客户端订阅与独立链接
@@ -1596,7 +1604,6 @@ regen_config() {
         return 1
     fi
     load_env || { echo -e "${RED}读取 ${ENV_FILE} 失败。${PLAIN}"; return 1; }
-    sync_env_locals
 
     local backup_dir="${CONF_DIR}/backup/regen-$(date +%Y%m%d-%H%M%S)"
     mkdir -p "$backup_dir" || { echo -e "${RED}无法创建备份目录 ${backup_dir}${PLAIN}"; return 1; }
@@ -2183,35 +2190,28 @@ write_singbox_config() {
         "VL_HANDSHAKE_HOST=$vl_hs" "VL_HANDSHAKE_PORT=$vl_hs_port"
 }
 
-set_env_scene() {
-    node_prefix="${1:-${NODE_PREFIX:-}}"
-    connect_host="${CONNECT_HOST:-$SERVER_IP}"
-    server_ip="$connect_host"
-    vl_port="$VL_PORT"
-    vl_sni="$VL_SNI"
-    user_uuid="$VL_UUID"
-    vl_privkey="${VL_PRIVKEY:-}"
-    vl_pubkey="$VL_PUBKEY"
-    vl_shortid="$VL_SHORTID"
-    hy_domain="${HY_DOMAIN:-}"
-    target_host="${TARGET_HOST:-$server_ip}"
-    hy_port="${HY_PORT:-8443}"
-    hy_password="${HY_PASS:-}"
-    sub_port="${SUB_PORT:-8444}"
-    sub_token="$SUB_TOKEN"
-    CERT_MODE="${CERT_MODE:-selfsigned}"
+# 从旧 env 捞回某键的原始值并按 _env_dq 的逆规则反转义（写出阶段会再统一转义）
+_env_recover() {
+    local raw
+    raw=$(env_get_kv "$1" 2>/dev/null || true)
+    printf '%b' "$raw"
 }
 
+# 写 env.conf 的唯一入口：直接读写大写状态变量（env.conf 字段名即变量名）。
 write_env_config() {
-    # 连接地址只有一处来源：没显式给就退回 server_ip，避免各调用点各写一遍
-    local connect_host="${connect_host:-${server_ip:-}}"
-    # 关键字段必须非空：这些值由调用方在函数内用 local 搬运，漏搬一行就会静默
-    # 写入空串（曾导致 NODE_PREFIX="" 让节点名变成 "-TCP"）。
-    # 这里显式拦住，宁可报错也不写坏配置。
+    # 归一化与默认值全部算在 local：校验或写盘失败时绝不修改全局大写变量。
+    local _connect_host="${CONNECT_HOST:-${SERVER_IP:-}}"
+    local _server_ip="$_connect_host"
+    local _target_host="${TARGET_HOST:-$_connect_host}"
+    local _hy_port="${HY_PORT:-8443}"
+    local _sub_port="${SUB_PORT:-8444}"
+    local _cert_mode="${CERT_MODE:-selfsigned}"
+    local _hy_domain="${HY_DOMAIN:-}"
+    # 关键字段必须非空：宁可报错也不写坏配置（曾导致 NODE_PREFIX="" 让节点名变成 "-TCP"）。
     local missing_keys="" v
-    for v in node_prefix connect_host server_ip vl_port vl_sni user_uuid vl_privkey vl_pubkey \
-             vl_shortid hy_port hy_password sub_port sub_token; do
-        [[ -z "${!v:-}" ]] && missing_keys="${missing_keys} ${v}"
+    for v in NODE_PREFIX _connect_host _server_ip VL_PORT VL_SNI VL_UUID VL_PRIVKEY VL_PUBKEY \
+             VL_SHORTID _hy_port HY_PASS _sub_port SUB_TOKEN; do
+        [[ -z "${!v:-}" ]] && missing_keys="${missing_keys} ${v#_}"
     done
     if [[ -n "$missing_keys" ]]; then
         echo -e "${RED}内部错误: 环境变量缺失 (${missing_keys# })，已中止写入 ${ENV_FILE}。${PLAIN}" >&2
@@ -2219,17 +2219,16 @@ write_env_config() {
     fi
 
     # 协议集合是安装期常量：只允许 PROTOCOLS 的非空子集，写库前统一成规范顺序
-    local _canon
-    _canon=$(proto_set_canon "${PROTO_SET:-reality hy2}") || {
+    local _proto_set
+    _proto_set=$(proto_set_canon "${PROTO_SET:-reality hy2}") || {
         echo -e "${RED}内部错误: PROTO_SET 取值非法 (${PROTO_SET:-空})，已中止写入 ${ENV_FILE}。${PLAIN}" >&2
         return 1
     }
-    PROTO_SET="$_canon"
 
     # 槽位桥接断言：写了落点就必须有完整参数，否则配置里会出现连向空地址的出口
-    local _n _f _v
+    local _n _f _v _srv _val
     for ((_n = 1; _n <= EXIT_SLOTS_MAX; _n++)); do
-        _v="EXIT${_n}_SERVER";   local _srv="${!_v:-}"
+        _v="EXIT${_n}_SERVER"; _srv="${!_v:-}"
         [[ -n "$_srv" ]] || continue
         for _f in SERVER PORT PASS; do
             _v="EXIT${_n}_${_f}"
@@ -2240,65 +2239,50 @@ write_env_config() {
         done
     done
 
+    # 可选键：内存已定义（含显式空串）用内存值，unset 且旧 env 存在则从旧文件捞回；
+    # 各键白名单校验保持独立（非法值会让 sing-box FATAL 或写坏订阅），写库前拒绝。
+    local k _ov
+    for k in "${OPTIONAL_ENV_KEYS[@]}"; do
+        if [[ -n "${!k+x}" ]]; then
+            _val="${!k}"
+        elif [[ -f "$ENV_FILE" ]]; then
+            _val=$(_env_recover "$k")
+        else
+            _val=""
+        fi
+        case "$k" in
+            OUTBOUND_STRATEGY)
+                case "$_val" in
+                    ""|prefer_ipv4|prefer_ipv6|ipv4_only) ;;
+                    *)
+                        echo -e "${RED}内部错误: OUTBOUND_STRATEGY 取值非法 (${_val})，已中止写入 ${ENV_FILE}。${PLAIN}" >&2
+                        return 1
+                        ;;
+                esac ;;
+            LINK_FP)
+                if [[ -n "$_val" && ! "$_val" =~ ^[A-Za-z0-9_.-]+$ ]]; then
+                    echo -e "${RED}内部错误: LINK_FP 取值非法 (${_val})，已中止写入 ${ENV_FILE}。${PLAIN}" >&2
+                    return 1
+                fi ;;
+            HY_LISTEN)
+                case "$_val" in
+                    ""|0.0.0.0|::) ;;
+                    *)
+                        echo -e "${RED}内部错误: HY_LISTEN 取值非法 (${_val})，已中止写入 ${ENV_FILE}。${PLAIN}" >&2
+                        return 1
+                        ;;
+                esac ;;
+            SUB_ENTRIES)
+                if ! validate_sub_entries "$_val"; then
+                    echo -e "${RED}内部错误: SUB_ENTRIES 取值非法 (${_val})，已中止写入 ${ENV_FILE}。${PLAIN}" >&2
+                    return 1
+                fi ;;
+        esac
+        _ov="OPT_$k"
+        printf -v "$_ov" '%s' "$_val"
+    done
+
     # 600：env.conf 含 Reality 私钥、Hy2 密码、订阅 Token，不能给其它本地用户读
-    # DIRECT_SUFFIXES 是部署方的私有配置（自有域名直连），重写时必须保留：
-    # 优先用内存中的值，否则从旧文件里捞回来，避免菜单改配置时被清空。
-    local direct_suffixes="${DIRECT_SUFFIXES:-}"
-    # 同 OUTBOUND_STRATEGY：unset 才从旧文件捞回，显式空串（菜单输入 - 清空）必须生效
-    if [[ -z "${DIRECT_SUFFIXES+x}" && -f "$ENV_FILE" ]]; then
-        direct_suffixes=$(grep -oP '^DIRECT_SUFFIXES="\K[^"]*' "$ENV_FILE" 2>/dev/null || true)
-    fi
-    # 出站地址族策略：部署方可选配置，重写时必须保留（同 DIRECT_SUFFIXES）。
-    # 取值白名单写在这里：非法值会让 sing-box 1.14 直接 FATAL 起不来，
-    # 所以在写库前拦住，宁可报错也不落盘。
-    local outbound_strategy="${OUTBOUND_STRATEGY:-}"
-    # 用 +x 区分「未定义」与「显式空串」：菜单选「默认」会把变量设成 ""，
-    # 那种情况必须覆盖清空，而不是从旧文件捞回旧值。
-    if [[ -z "${OUTBOUND_STRATEGY+x}" && -f "$ENV_FILE" ]]; then
-        outbound_strategy=$(grep -oP '^OUTBOUND_STRATEGY="\K[^"]*' "$ENV_FILE" 2>/dev/null || true)
-    fi
-    case "$outbound_strategy" in
-        ""|prefer_ipv4|prefer_ipv6|ipv4_only) ;;
-        *)
-            echo -e "${RED}内部错误: OUTBOUND_STRATEGY 取值非法 (${outbound_strategy})，已中止写入 ${ENV_FILE}。${PLAIN}" >&2
-            return 1
-            ;;
-    esac
-    OUTBOUND_STRATEGY="$outbound_strategy"
-    # Shadowrocket links.txt 的指纹覆盖：空值保持默认 fp=chrome；非空时写 fingerprint=<值>。
-    local link_fp="${LINK_FP:-}"
-    if [[ -z "${LINK_FP+x}" && -f "$ENV_FILE" ]]; then
-        link_fp=$(grep -oP '^LINK_FP="\K[^"]*' "$ENV_FILE" 2>/dev/null || true)
-    fi
-    if [[ -n "$link_fp" && ! "$link_fp" =~ ^[A-Za-z0-9_.-]+$ ]]; then
-        echo -e "${RED}内部错误: LINK_FP 取值非法 (${link_fp})，已中止写入 ${ENV_FILE}。${PLAIN}" >&2
-        return 1
-    fi
-    LINK_FP="$link_fp"
-    # Hy2 入站监听地址：默认 0.0.0.0；需要 IPv6 双栈时设为 ::（部署方配置，重写时保留）
-    local hy_listen="${HY_LISTEN:-}"
-    if [[ -z "${HY_LISTEN+x}" && -f "$ENV_FILE" ]]; then
-        hy_listen=$(grep -oP '^HY_LISTEN="\K[^"]*' "$ENV_FILE" 2>/dev/null || true)
-    fi
-    case "$hy_listen" in
-        ""|0.0.0.0|::) ;;
-        *)
-            echo -e "${RED}内部错误: HY_LISTEN 取值非法 (${hy_listen})，已中止写入 ${ENV_FILE}。${PLAIN}" >&2
-            return 1
-            ;;
-    esac
-    HY_LISTEN="$hy_listen"
-    # 多入口节点（SUB_ENTRIES）：可选配置，重写 env 时必须保留；非法值写库前拒绝。
-    local sub_entries="${SUB_ENTRIES:-}"
-    if [[ -z "${SUB_ENTRIES+x}" && -f "$ENV_FILE" ]]; then
-        sub_entries=$(grep -oP '^SUB_ENTRIES="\K[^"]*' "$ENV_FILE" 2>/dev/null || true)
-    fi
-    if ! validate_sub_entries "$sub_entries"; then
-        echo -e "${RED}内部错误: SUB_ENTRIES 取值非法 (${sub_entries})，已中止写入 ${ENV_FILE}。${PLAIN}" >&2
-        return 1
-    fi
-    SUB_ENTRIES="$sub_entries"
-    # 所有槽统一写 EXIT<n>_*，由循环统一写出，加槽位只需要改 EXIT_SLOTS_MAX。
     local _env_tmp
     _env_tmp=$(mktemp "${ENV_FILE}.tmp.XXXXXX") || {
         echo -e "${RED}内部错误: 无法创建 ${ENV_FILE} 的临时文件，已中止。${PLAIN}" >&2
@@ -2307,33 +2291,42 @@ write_env_config() {
     TMP_CLEANUP+=("$_env_tmp")
     # 先写临时文件再 mv：中途被打断时旧 env 完整保留，不会留下半截配置。
     ( umask 077; cat > "$_env_tmp" <<EOF
-NODE_PREFIX="$(_env_dq "${node_prefix}")"
-SERVER_IP="$(_env_dq "${server_ip}")"
-VL_PORT="$(_env_dq "${vl_port}")"
-VL_SNI="$(_env_dq "${vl_sni}")"
-VL_UUID="$(_env_dq "${user_uuid}")"
-VL_PRIVKEY="$(_env_dq "${vl_privkey}")"
-VL_PUBKEY="$(_env_dq "${vl_pubkey}")"
-VL_SHORTID="$(_env_dq "${vl_shortid}")"
-HY_DOMAIN="$(_env_dq "${hy_domain}")"
-CONNECT_HOST="$(_env_dq "${connect_host:-$server_ip}")"
-TARGET_HOST="$(_env_dq "${target_host}")"
-HY_PORT="$(_env_dq "${hy_port}")"
-HY_LISTEN="$(_env_dq "${hy_listen}")"
-HY_PASS="$(_env_dq "${hy_password}")"
-SUB_PORT="$(_env_dq "${sub_port}")"
-SUB_TOKEN="$(_env_dq "${sub_token}")"
-CERT_MODE="$(_env_dq "${CERT_MODE:-selfsigned}")"
-PROTO_SET="$(_env_dq "${PROTO_SET}")"
-DIRECT_SUFFIXES="$(_env_dq "${direct_suffixes}")"
-OUTBOUND_STRATEGY="$(_env_dq "${outbound_strategy}")"
-LINK_FP="$(_env_dq "${link_fp}")"
-SUB_ENTRIES="$(_env_dq "${sub_entries}")"
+NODE_PREFIX="$(_env_dq "${NODE_PREFIX:-}")"
+SERVER_IP="$(_env_dq "$_server_ip")"
+VL_PORT="$(_env_dq "${VL_PORT:-}")"
+VL_SNI="$(_env_dq "${VL_SNI:-}")"
+VL_UUID="$(_env_dq "${VL_UUID:-}")"
+VL_PRIVKEY="$(_env_dq "${VL_PRIVKEY:-}")"
+VL_PUBKEY="$(_env_dq "${VL_PUBKEY:-}")"
+VL_SHORTID="$(_env_dq "${VL_SHORTID:-}")"
+HY_DOMAIN="$(_env_dq "$_hy_domain")"
+CONNECT_HOST="$(_env_dq "$_connect_host")"
+TARGET_HOST="$(_env_dq "$_target_host")"
+HY_PORT="$(_env_dq "$_hy_port")"
+HY_LISTEN="$(_env_dq "$OPT_HY_LISTEN")"
+HY_PASS="$(_env_dq "${HY_PASS:-}")"
+SUB_PORT="$(_env_dq "$_sub_port")"
+SUB_TOKEN="$(_env_dq "${SUB_TOKEN:-}")"
+CERT_MODE="$(_env_dq "$_cert_mode")"
+PROTO_SET="$(_env_dq "$_proto_set")"
+DIRECT_SUFFIXES="$(_env_dq "$OPT_DIRECT_SUFFIXES")"
+OUTBOUND_STRATEGY="$(_env_dq "$OPT_OUTBOUND_STRATEGY")"
+LINK_FP="$(_env_dq "$OPT_LINK_FP")"
+SUB_ENTRIES="$(_env_dq "$OPT_SUB_ENTRIES")"
 EOF
         for ((_n = 1; _n <= EXIT_SLOTS_MAX; _n++)); do
-            for _f in TYPE METHOD SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
+            for _f in "${EXIT_SLOT_FIELDS[@]}"; do
                 _v="EXIT${_n}_${_f}"
-                printf 'EXIT%d_%s="%s"\n' "$_n" "$_f" "$(_env_dq "${!_v:-}")" >> "$_env_tmp"
+                # 内存已定义（含删槽时显式设 ""）写内存值；unset 且旧 env 存在则原样捞回，
+                # 避免没 load_env 的调用路径把已有槽位凭据写空。
+                if [[ -n "${!_v+x}" ]]; then
+                    _val="${!_v}"
+                elif [[ -f "$ENV_FILE" ]]; then
+                    _val=$(_env_recover "$_v")
+                else
+                    _val=""
+                fi
+                printf 'EXIT%d_%s="%s"\n' "$_n" "$_f" "$(_env_dq "$_val")" >> "$_env_tmp"
             done
         done
     ) || { rm -f "$_env_tmp"; return 1; }
@@ -2343,8 +2336,20 @@ EOF
         echo -e "${RED}内部错误: 写入 ${ENV_FILE} 失败，原文件未改动。${PLAIN}" >&2
         return 1
     fi
+    # 落盘成功后才回写全局大写变量
+    CONNECT_HOST="$_connect_host"
+    SERVER_IP="$_server_ip"
+    TARGET_HOST="$_target_host"
+    HY_PORT="$_hy_port"
+    SUB_PORT="$_sub_port"
+    CERT_MODE="$_cert_mode"
+    HY_DOMAIN="$_hy_domain"
+    PROTO_SET="$_proto_set"
+    for k in "${OPTIONAL_ENV_KEYS[@]}"; do
+        _ov="OPT_$k"
+        printf -v "$k" '%s' "${!_ov}"
+    done
     ENV_LOADED=""
-
 }
 
 # 校验 sing-box 配置、重启并全量刷新客户端文件与 Caddy 订阅。
@@ -2373,10 +2378,6 @@ _render_and_reload() {
         echo -e "${RED}未找到 sing-box 内核，无法应用配置。${PLAIN}"
         return 1
     fi
-
-    # 出口字段是运行时派生的：漏 sync 会让 apply_exit_config 认为槽位为空，
-    # 中转单元与 2053/2054 静默消失（本仓库发生过两次）。
-    sync_env_locals
 
     # 不做配置回滚：调用方已经用 write_singbox_config 把新配置 mv 到正式位置，
     # 此处再备份只会备份到「刚写入的新配置」，回滚等于把坏配置复制回自己。
@@ -2407,8 +2408,8 @@ _render_and_reload() {
 
     # setup_caddy_subscription 末尾已经 reload 过一次 Caddy，这里不再重复调用，
     # 只补一次监听校验（热重载后端口偶尔要几百毫秒才起来）。
-    setup_caddy_subscription "$target_host" "$sub_token" "$sub_port" "$CERT_MODE"
-    verify_caddy_listening "$sub_port" || true
+    setup_caddy_subscription "${TARGET_HOST:-${CONNECT_HOST:-}}" "${SUB_TOKEN:-}" "${SUB_PORT:-8444}" "${CERT_MODE:-selfsigned}"
+    verify_caddy_listening "${SUB_PORT:-8444}" || true
 }
 
 # 公网 IPv4 探测：必须校验格式，别把代理/劫持返回的字符串当 IP 写进配置
@@ -2494,12 +2495,12 @@ install_node() {
         fi
     fi
 
-    local server_ip
-    server_ip=$(detect_public_ip || true)
-    server_ip=${server_ip:-}
+    local d_server_ip
+    d_server_ip=$(detect_public_ip || true)
+    d_server_ip=${d_server_ip:-}
     # 连接地址是安装期常量：重装沿用 env 里已有的 CONNECT_HOST，否则用探测到的 IP
-    local connect_host="${CONNECT_HOST:-$server_ip}"
-    if [[ -z "$server_ip" ]]; then
+    local d_connect_host="${CONNECT_HOST:-$d_server_ip}"
+    if [[ -z "$d_server_ip" ]]; then
         echo -e "${RED}无法探测本机公网 IPv4（curl icanhazip/ipify 均失败）。${PLAIN}"
         echo -e "${YELLOW}自签证书需要真实公网 IP，请检查网络后重试。${PLAIN}"
         return 1
@@ -2510,7 +2511,7 @@ install_node() {
     ask_proto_set || { echo -e "${RED}输入结束，安装中止。${PLAIN}"; return 1; }
 
     # 集合是安装期常量：不在集合里的协议连参数都不问，也不校验端口
-    local vl_port="${old_vl_port:-443}" vl_sni="" handover_domain=""
+    local d_vl_port="${old_vl_port:-443}" d_vl_sni="" handover_domain=""
     local local_sites=() _site_default
     mapfile -t local_sites < <(local_site_domains)
 
@@ -2524,17 +2525,17 @@ install_node() {
             if [[ "${ASK_EOF:-0}" == "1" ]]; then
                 echo -e "${RED}输入结束，安装中止。${PLAIN}"; return 1
             fi
-            if ! validate_port "$vl_port"; then
+            if ! validate_port "$d_vl_port"; then
                 echo -e "${RED}端口非法（应为 1-65535 的整数），请重新输入。${PLAIN}"; continue
             fi
 
             local _holder=""
-            _holder=$(port_holder "$vl_port" tcp 2>/dev/null || true)
+            _holder=$(port_holder "$d_vl_port" tcp 2>/dev/null || true)
 
             # 端口被本机 Caddy 站点占着：把站点搬到回环，腾出端口给 Reality（伪装站交接）
             if [[ "$_holder" == *caddy* ]]; then
                 if (( ${#local_sites[@]} == 0 )); then
-                    echo -e "${RED}${vl_port} 被 Caddy 占用，但 /etc/caddy/sites 里没有可接管的站点块。${PLAIN}"
+                    echo -e "${RED}${d_vl_port} 被 Caddy 占用，但 /etc/caddy/sites 里没有可接管的站点块。${PLAIN}"
                     echo -e "${YELLOW}  请先停掉占用该端口的服务，或换一个 Reality 端口。${PLAIN}"
                     continue
                 fi
@@ -2552,7 +2553,7 @@ install_node() {
                 if ! _site=$(site_file_for "$_pick"); then
                     echo -e "${RED}✗ 找不到 ${_pick} 的站点文件，无法接管。${PLAIN}"; continue
                 fi
-                echo -e "${YELLOW}${vl_port} 现在由 Caddy 的 ${_pick} 占用，将搬到 127.0.0.1:$FLIP_PORT，把 ${vl_port} 让给 Reality。${PLAIN}"
+                echo -e "${YELLOW}${d_vl_port} 现在由 Caddy 的 ${_pick} 占用，将搬到 127.0.0.1:$FLIP_PORT，把 ${d_vl_port} 让给 Reality。${PLAIN}"
                 if ! site_handover_to_loopback "$_site" "$_pick" "$FLIP_PORT"; then
                     echo -e "${RED}✗ 站点迁移失败（Caddy 校验 / 重载 / 回环 HTTPS 探测未通过），已还原。${PLAIN}"
                     echo -e "${YELLOW}  请手工把站点改到 127.0.0.1:$FLIP_PORT，或换一个 Reality 端口。${PLAIN}"
@@ -2560,25 +2561,25 @@ install_node() {
                 fi
                 handover_domain="$_pick"
                 echo -e "${GREEN}✓ ${_pick} 已搬到 127.0.0.1:$FLIP_PORT，伪装域名将固定为它${PLAIN}"
-                check_port_conflict "$vl_port" "tcp" "vless" && break
+                check_port_conflict "$d_vl_port" "tcp" "vless" && break
                 continue
             fi
 
             if [[ -n "$_holder" && "$_holder" != *sing-box* ]]; then
-                echo -e "${RED}检测到 ${_holder} 占用 ${vl_port}，本脚本只接管 Caddy 站点。${PLAIN}"
+                echo -e "${RED}检测到 ${_holder} 占用 ${d_vl_port}，本脚本只接管 Caddy 站点。${PLAIN}"
                 echo -e "${YELLOW}  请手工把它挪到 127.0.0.1:$FLIP_PORT，或换一个 Reality 端口。${PLAIN}"
                 continue
             fi
 
-            check_port_conflict "$vl_port" "tcp" "vless" && break
+            check_port_conflict "$d_vl_port" "tcp" "vless" && break
         done
         # 写入全局，供后续 hy_port / sub_port 的冲突校验比较（新建时 env.conf 里还没有值）
-        VL_PORT="$vl_port"
+        VL_PORT="$d_vl_port"
 
         if [[ -n "$handover_domain" ]]; then
             # 站点已经搬到回环当回落目标，SNI 必须就是它，否则回落会打到别的域名上
-            vl_sni="$handover_domain"
-            echo -e "${GREEN}✓ 伪装域名: ${vl_sni}${PLAIN}"
+            d_vl_sni="$handover_domain"
+            echo -e "${GREEN}✓ 伪装域名: ${d_vl_sni}${PLAIN}"
         else
             if (( ${#local_sites[@]} )); then
                 if (( ${#local_sites[@]} == 1 )); then
@@ -2601,12 +2602,12 @@ install_node() {
                 if [[ "${ASK_EOF:-0}" == "1" ]]; then
                     echo -e "${RED}输入结束，安装中止。${PLAIN}"; return 1
                 fi
-                vl_sni=$(trim_string "$vl_sni")
-                vl_sni=${vl_sni:-$_site_default}
-                if [[ "$vl_sni" == "$server_ip" ]]; then
+                d_vl_sni=$(trim_string "$d_vl_sni")
+                d_vl_sni=${d_vl_sni:-$_site_default}
+                if [[ "$d_vl_sni" == "$d_server_ip" ]]; then
                     echo -e "${RED}Reality 伪装域名不能是本机 IP，请重新输入！${PLAIN}"; continue
                 fi
-                if ! validate_domain "$vl_sni"; then
+                if ! validate_domain "$d_vl_sni"; then
                     echo -e "${RED}域名格式非法（示例: www.icloud.com），请重新输入！${PLAIN}"; continue
                 fi
                 break
@@ -2614,11 +2615,11 @@ install_node() {
         fi
     fi
     # 没装 Reality 时 VL_SNI 只是 env 的占位值（订阅与回落都不用），优先沿用旧值
-    [[ -n "$vl_sni" ]] || vl_sni="${old_vl_sni:-}"
+    [[ -n "$d_vl_sni" ]] || d_vl_sni="${old_vl_sni:-}"
 
     echo -e "\n${GRAY}──────── ${BOLD}[2/3] 域名与证书${PLAIN}"
 
-    local hy_domain=""
+    local d_hy_domain=""
     local _domain_mode=""
 
     # 1. 优先检测本地已存在的域名配置
@@ -2627,17 +2628,17 @@ install_node() {
         local reuse_domain=""
         ask "是否继续使用此域名？Y/n (回车沿用，输入 n 更换域名或使用 IP): " reuse_domain
         if [[ -z "$reuse_domain" || "${reuse_domain,,}" == "y" || "${reuse_domain,,}" == "yes" ]]; then
-            hy_domain="$old_domain"
-            echo -e "已选择沿用当前域名: ${hy_domain}"
-            if ! check_domain_ip_binding "$hy_domain" "$server_ip"; then
-                hy_domain=""
+            d_hy_domain="$old_domain"
+            echo -e "已选择沿用当前域名: ${d_hy_domain}"
+            if ! check_domain_ip_binding "$d_hy_domain" "$d_server_ip"; then
+                d_hy_domain=""
             fi
         fi
     fi
 
     # 2. 若无已配置域名，或用户输入 n 放弃沿用，则提示输入
-    if [[ -z "$hy_domain" ]]; then
-        echo -e "${GRAY}域名需在 Cloudflare 指向 ${server_ip}（仅限 DNS，小黄云会断 UDP）${PLAIN}"
+    if [[ -z "$d_hy_domain" ]]; then
+        echo -e "${GRAY}域名需在 Cloudflare 指向 ${d_server_ip}（仅限 DNS，小黄云会断 UDP）${PLAIN}"
         echo -e "${GRAY}证书模式在安装时确定：填域名 = Let's Encrypt 证书；输入字母 ip 或本机公网 IP = IP 自签（之后要换只能重跑安装）${PLAIN}"
         if (( ${#local_sites[@]} )); then
             echo -e "${GRAY}本机站点 ${local_sites[0]} 可复用现成证书（推荐）${PLAIN}"
@@ -2648,26 +2649,26 @@ install_node() {
             if [[ "${ASK_EOF:-0}" == "1" ]]; then
                 echo -e "${RED}输入结束，安装中止。${PLAIN}"; return 1
             fi
-            hy_domain=$(trim_string "$hy_domain")
+            d_hy_domain=$(trim_string "$d_hy_domain")
 
-            case "${hy_domain,,}" in
+            case "${d_hy_domain,,}" in
                 "") echo -e "${RED}必须填域名；确实要用 IP 自签请输入字母 ip 或本机公网 IP（自签只适用于 IP 直连，不推荐）${PLAIN}"; continue ;;
             esac
 
-            _domain_mode=$(classify_domain_input "$hy_domain" "$server_ip")
+            _domain_mode=$(classify_domain_input "$d_hy_domain" "$d_server_ip")
             case "$_domain_mode" in
-                selfsigned) hy_domain=""; break ;;
+                selfsigned) d_hy_domain=""; break ;;
                 ip-mismatch)
-                    echo -e "${RED}IP 地址 ${hy_domain} 不是本机公网 IP (${server_ip})；IP 自签只能用本机公网 IP，或输入字母 ip。${PLAIN}"
+                    echo -e "${RED}IP 地址 ${d_hy_domain} 不是本机公网 IP (${d_server_ip})；IP 自签只能用本机公网 IP，或输入字母 ip。${PLAIN}"
                     continue
                     ;;
             esac
 
-            if ! validate_domain "$hy_domain"; then
-                echo -e "${RED}域名格式非法: ${hy_domain}（示例: node.example.com）${PLAIN}"
+            if ! validate_domain "$d_hy_domain"; then
+                echo -e "${RED}域名格式非法: ${d_hy_domain}（示例: node.example.com）${PLAIN}"
                 continue
             fi
-            if ! check_domain_ip_binding "$hy_domain" "$server_ip"; then
+            if ! check_domain_ip_binding "$d_hy_domain" "$d_server_ip"; then
                 echo -e "${YELLOW}请重新输入域名（或输入字母 ip / 本机公网 IP 使用 IP 自签）。${PLAIN}"
                 continue
             fi
@@ -2675,14 +2676,14 @@ install_node() {
         done
     fi
 
-    local target_host="$hy_domain"
+    local d_target_host="$d_hy_domain"
     local cf_token=""
 
-    if [[ -z "$hy_domain" ]]; then
+    if [[ -z "$d_hy_domain" ]]; then
         echo -e "${YELLOW}已选择 IP 自签证书模式 (IP 直连 + skip-cert-verify)；之后要改用域名需重跑安装。${PLAIN}"
-        target_host="$server_ip"
+        d_target_host="$d_server_ip"
     else
-        target_host="$hy_domain"
+        d_target_host="$d_hy_domain"
         # 支持预置 CF_TOKEN 环境变量（无人值守部署）；必须同步到局部变量，否则会误判为「没 Token」
         if [[ -n "${CF_TOKEN:-}" ]]; then
             cf_token="$CF_TOKEN"
@@ -2690,16 +2691,16 @@ install_node() {
 
         # 检查本地是否已有「确实覆盖该域名」且配对有效的证书：若是，可免输 Token 直接复用
         local reuse_local_cert=false
-        if cert_covers_domain "$hy_domain"; then
+        if cert_covers_domain "$d_hy_domain"; then
             reuse_local_cert=true
-            echo -e "${GREEN}检测到本地已有 ${hy_domain} 的有效证书，已自动复用（免输 CF Token）。${PLAIN}"
+            echo -e "${GREEN}检测到本地已有 ${d_hy_domain} 的有效证书，已自动复用（免输 CF Token）。${PLAIN}"
         fi
 
         if [[ -z "$cf_token" && "$reuse_local_cert" != "true" ]]; then
             if prompt_cf_token; then
                 cf_token="$PROMPTED_CF_TOKEN"
             else
-                echo -e "${RED}未提供 CF Token，无法为 ${hy_domain} 签发证书，安装中止。${PLAIN}"
+                echo -e "${RED}未提供 CF Token，无法为 ${d_hy_domain} 签发证书，安装中止。${PLAIN}"
                 echo -e "${YELLOW}  重跑安装并填 Token；或输入字母 ip / 本机公网 IP 改用 IP 自签。${PLAIN}"
                 return 1
             fi
@@ -2709,42 +2710,42 @@ install_node() {
     # Reality 的伪装目标在签证书前先判掉：站点证书坏了 / 有站点却不是 443 / 外部 SNI 不通，
     # 这三条都会让「配置、进程、订阅全绿但所有客户端握手失败」。
     if proto_in_set reality; then
-        reality_target_check "$vl_port" "$vl_sni" || return 1
+        reality_target_check "$d_vl_port" "$d_vl_sni" || return 1
     fi
 
-    local hy_port="${old_hy_port:-8443}"
+    local d_hy_port="${old_hy_port:-8443}"
     if proto_in_set hy2; then
         while true; do
             ask_trim "请输入 Hysteria2 主监听 UDP 端口 [默认: ${CYAN}${old_hy_port:-8443}${PLAIN}]: " "${old_hy_port:-8443}" hy_port
             if [[ "${ASK_EOF:-0}" == "1" ]]; then
                 echo -e "${RED}输入结束，安装中止。${PLAIN}"; return 1
             fi
-            if ! validate_port "$hy_port"; then
+            if ! validate_port "$d_hy_port"; then
                 echo -e "${RED}端口非法（应为 1-65535 的整数），请重新输入。${PLAIN}"; continue
             fi
-            check_port_conflict "$hy_port" "udp" "hy2" && break
+            check_port_conflict "$d_hy_port" "udp" "hy2" && break
         done
     fi
-    HY_PORT="$hy_port"
+    HY_PORT="$d_hy_port"
 
     echo -e "\n${GRAY}──────── ${BOLD}[3/3] 订阅与节点${PLAIN}"
-    local sub_port
+    local d_sub_port
     while true; do
         ask_trim "请输入 Caddy 订阅监听端口 [默认: ${CYAN}${old_sub_port:-8444}${PLAIN}]: " "${old_sub_port:-8444}" sub_port
         if [[ "${ASK_EOF:-0}" == "1" ]]; then
             echo -e "${RED}输入结束，安装中止。${PLAIN}"; return 1
         fi
-        if ! validate_port "$sub_port"; then
+        if ! validate_port "$d_sub_port"; then
             echo -e "${RED}端口非法（应为 1-65535 的整数），请重新输入。${PLAIN}"; continue
         fi
-        check_port_conflict "$sub_port" "tcp" "sub" && break
+        check_port_conflict "$d_sub_port" "tcp" "sub" && break
     done
 
-    local node_prefix
+    local d_node_prefix
     ask_trim "请输入节点名称前缀 (如 HK / US / JP) [默认: ${CYAN}${old_prefix:-Node}${PLAIN}]: " "${old_prefix:-Node}" node_prefix
     # 去掉会破坏 YAML/URI 的字符（引号、逗号、井号、冒号、反斜杠）
-    node_prefix=$(printf '%s' "$node_prefix" | tr -d '\"'"'"',#:\\')
-    [[ -z "$node_prefix" ]] && node_prefix="Node"
+    d_node_prefix=$(printf '%s' "$d_node_prefix" | tr -d '\"'"'"',#:\\')
+    [[ -z "$d_node_prefix" ]] && d_node_prefix="Node"
 
     # 证书重生成前先停 sing-box，避免文件监视器读到写入中途的 cert/key 组合
     if systemctl is-active --quiet sing-box; then
@@ -2752,26 +2753,26 @@ install_node() {
     fi
 
     # 签发证书（域名走 CF DNS API，无域名走 10 年 IP ECC 自签）
-    if ! issue_cert_bundle "$hy_domain" "$cf_token" "$server_ip"; then
+    if ! issue_cert_bundle "$d_hy_domain" "$cf_token" "$d_server_ip"; then
         systemctl start sing-box 2>/dev/null || true
         echo -e "${RED}证书阶段失败，已恢复原有 sing-box 服务，安装中止。${PLAIN}"
         return 1
     fi
     if [[ "$CERT_MODE" == "domain" ]]; then
-        target_host="$hy_domain"
+        d_target_host="$d_hy_domain"
     else
-        target_host="$server_ip"
-        hy_domain=""
+        d_target_host="$d_server_ip"
+        d_hy_domain=""
     fi
     # Hy2 是证书的消费者：域名模式下证书必须覆盖该域名，否则中止（不回退自签）
     if proto_in_set hy2; then
-        hy2_cert_sync "$hy_domain" || {
+        hy2_cert_sync "$d_hy_domain" || {
             systemctl start sing-box 2>/dev/null || true
             return 1
         }
     fi
     # 没装 Reality 时 VL_SNI 只占位；优先沿用旧值，其次用域名/本机 IP（env 要求非空）
-    [[ -n "$vl_sni" ]] || vl_sni="${hy_domain:-$server_ip}"
+    [[ -n "$d_vl_sni" ]] || d_vl_sni="${d_hy_domain:-$d_server_ip}"
 
     # 生成密钥凭证（任一步失败都必须中止，否则空值会写进配置导致服务起不来）
     local key_pair vl_privkey vl_pubkey vl_shortid user_uuid hy_password sub_token
@@ -2788,33 +2789,33 @@ install_node() {
     fi
 
     if [[ -n "$keep_privkey" && -n "$keep_pubkey" && -n "$keep_uuid" && -n "$keep_shortid" ]]; then
-        vl_privkey="$keep_privkey"; vl_pubkey="$keep_pubkey"
-        user_uuid="$keep_uuid"; vl_shortid="$keep_shortid"
+        d_vl_privkey="$keep_privkey"; d_vl_pubkey="$keep_pubkey"
+        d_user_uuid="$keep_uuid"; d_vl_shortid="$keep_shortid"
         echo -e "${GREEN}✓ 沿用现有 Reality 凭据（UUID / 私钥 / short-id）${PLAIN}"
     else
         echo -e "生成安全密钥凭证..."
         key_pair=$(/usr/local/bin/sing-box generate reality-keypair) || {
             echo -e "${RED}Reality 密钥对生成失败，已中止。${PLAIN}"; return 1; }
-        vl_privkey=$(echo "$key_pair" | awk '/PrivateKey/{print $2}')
-        vl_pubkey=$(echo "$key_pair" | awk '/PublicKey/{print $2}')
-        vl_shortid=$(/usr/local/bin/sing-box generate rand 8 --hex) || vl_shortid=""
-        user_uuid=$(/usr/local/bin/sing-box generate uuid) || user_uuid=""
+        d_vl_privkey=$(echo "$key_pair" | awk '/PrivateKey/{print $2}')
+        d_vl_pubkey=$(echo "$key_pair" | awk '/PublicKey/{print $2}')
+        d_vl_shortid=$(/usr/local/bin/sing-box generate rand 8 --hex) || d_vl_shortid=""
+        d_user_uuid=$(/usr/local/bin/sing-box generate uuid) || d_user_uuid=""
     fi
     if [[ -n "$keep_hypass" ]]; then
-        hy_password="$keep_hypass"; echo -e "${GREEN}✓ 沿用现有 Hysteria2 密码${PLAIN}"
+        d_hy_password="$keep_hypass"; echo -e "${GREEN}✓ 沿用现有 Hysteria2 密码${PLAIN}"
     else
-        hy_password=$(/usr/local/bin/sing-box generate rand 16 --base64 | tr -dc 'a-zA-Z0-9' | head -c 16) || hy_password=""
+        d_hy_password=$(/usr/local/bin/sing-box generate rand 16 --base64 | tr -dc 'a-zA-Z0-9' | head -c 16) || d_hy_password=""
     fi
     if [[ -n "$keep_token" ]]; then
-        sub_token="$keep_token"; echo -e "${GREEN}✓ 沿用现有订阅 token（旧链接继续有效）${PLAIN}"
+        d_sub_token="$keep_token"; echo -e "${GREEN}✓ 沿用现有订阅 token（旧链接继续有效）${PLAIN}"
     else
-        sub_token=$(openssl rand -hex 12) || sub_token=""
+        d_sub_token=$(openssl rand -hex 12) || d_sub_token=""
     fi
-    if [[ -z "$vl_privkey" || -z "$vl_pubkey" || -z "$vl_shortid" || -z "$user_uuid" || -z "$sub_token" ]]; then
+    if [[ -z "$d_vl_privkey" || -z "$d_vl_pubkey" || -z "$d_vl_shortid" || -z "$d_user_uuid" || -z "$d_sub_token" ]]; then
         echo -e "${RED}关键凭证生成不完整（privkey/uuid/shortid/token 有空值），已中止安装。${PLAIN}"
         return 1
     fi
-    if [[ -z "$hy_password" ]]; then
+    if [[ -z "$d_hy_password" ]]; then
         echo -e "${RED}Hysteria2 密码生成失败，已中止安装。${PLAIN}"
         return 1
     fi
@@ -2846,13 +2847,30 @@ install_node() {
     # 换伪装域名 / 去掉 Reality 时，旧站点必须从回环搬回公网 443：
     # 翻转是「站点块」上的状态，不跟着 env 走，漏了这一步站点会永久消失。
     if [[ -n "$old_vl_sni" ]] && site_file_for "$old_vl_sni" >/dev/null 2>&1 \
-       && { ! proto_in_set reality || [[ "$old_vl_sni" != "$vl_sni" ]]; }; then
+       && { ! proto_in_set reality || [[ "$old_vl_sni" != "$d_vl_sni" ]]; }; then
         if flip_site off "$old_vl_sni"; then
             echo -e "${GREEN}✓ 旧站点 ${old_vl_sni} 已搬回公网 443${PLAIN}"
         else
             echo -e "${YELLOW}⚠ 旧站点 ${old_vl_sni} 未能搬回公网，请手工检查${PLAIN}"
         fi
     fi
+
+    # 大写状态一次性赋值（write_env_config 只读大写；草稿只在本函数内使用）
+    NODE_PREFIX="$d_node_prefix"
+    SERVER_IP="$d_server_ip"
+    CONNECT_HOST="$d_connect_host"
+    TARGET_HOST="$d_target_host"
+    VL_PORT="$d_vl_port"
+    VL_SNI="$d_vl_sni"
+    VL_UUID="$d_user_uuid"
+    VL_PRIVKEY="$d_vl_privkey"
+    VL_PUBKEY="$d_vl_pubkey"
+    VL_SHORTID="$d_vl_shortid"
+    HY_DOMAIN="$d_hy_domain"
+    HY_PORT="$d_hy_port"
+    HY_PASS="$d_hy_password"
+    SUB_PORT="$d_sub_port"
+    SUB_TOKEN="$d_sub_token"
 
     if ! write_env_config; then
         echo -e "${RED}环境配置写入失败，安装中止。${PLAIN}"
@@ -2886,7 +2904,7 @@ EOF
     install_simbo_command
 
     # 每次重装换新 Token（顺手换锁），并把旧 Token 目录与历史残留一次清干净。
-    find "$WEB_DIR" -mindepth 1 -maxdepth 1 -type d ! -name "$sub_token" -exec rm -rf {} + 2>/dev/null || true
+    find "$WEB_DIR" -mindepth 1 -maxdepth 1 -type d ! -name "$d_sub_token" -exec rm -rf {} + 2>/dev/null || true
 
     # 订阅站不在安装层单独建：render_and_reload 内部按「先写文件、再写站点、再自检」的顺序做，
     # 安装层提前建一次会拿旧 token 去自检，导致一次无意义的 404 告警。
@@ -2901,7 +2919,7 @@ EOF
     fi
     # 站点必须在 sing-box 抢 443 之前让出端口（Caddy 还占着时重启会 bind 失败）
     if proto_in_set reality; then
-        if ! flip_site on "$vl_sni"; then
+        if ! flip_site on "$VL_SNI"; then
             echo -e "${RED}✗ 伪装站点未能让出 443，安装中止（站点文件已还原）${PLAIN}"
             return 1
         fi
@@ -2964,7 +2982,6 @@ show_links() {
         return 1
     fi
     load_env
-    sync_env_locals
 
     # 链接不再手拼：直接重建订阅（生成器含链式节点），再展示 links.txt，
     # 保证「菜单里看到的」= 「客户端拉到的」。
@@ -3147,6 +3164,10 @@ uninstall_all() {
 # 槽 n>1 用 EXIT<n>_* 字段与 exit<n>-* tag。槽 1 的字段名与 tag 一个都不许改：
 # 存量节点的订阅、客户端配置全都指着它们。
 EXIT_SLOTS_MAX=5
+# 可选 env 键（写 env 时 unset 从旧文件捞回、显式空串覆盖清空）
+OPTIONAL_ENV_KEYS=(DIRECT_SUFFIXES OUTBOUND_STRATEGY LINK_FP HY_LISTEN SUB_ENTRIES)
+# 出口槽位字段（EXIT<n>_<字段>）
+EXIT_SLOT_FIELDS=(TYPE METHOD SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY)
 EXIT_SS_METHOD="2022-blake3-aes-128-gcm"
 
 # 出站协议规范名：hy2（默认）或 ss2022；历史别名 ss/shadowsocks 兼容读取。
@@ -3480,20 +3501,6 @@ sync_hy2_cert() {
 
 
 # 把大写 env 变量搬进 write_env_config 需要的变量名
-sync_env_locals() {
-    node_prefix="$NODE_PREFIX"
-    # 唯一连接地址，安装期定死：CONNECT_HOST（老 env 没有该键时退回 SERVER_IP）。
-    # 渲染期不做任何「域名优先 / 解析 / 回退」——地址只有一处来源，域名只用于 TLS。
-    server_ip="${CONNECT_HOST:-$SERVER_IP}"
-    vl_port="$VL_PORT"; vl_sni="$VL_SNI"; user_uuid="$VL_UUID"
-    vl_privkey="$VL_PRIVKEY"; vl_pubkey="$VL_PUBKEY"; vl_shortid="$VL_SHORTID"
-    hy_domain="${HY_DOMAIN:-}"
-    # target_host 只给 Caddy 订阅端点与证书用，绝不作为节点 server
-    target_host="${TARGET_HOST:-$server_ip}"
-    hy_port="$HY_PORT"; hy_password="$HY_PASS"
-    sub_port="$SUB_PORT"
-    sub_token="$SUB_TOKEN"
-}
 
 # 出口连通性自检 + 结果播报（三态）
 report_exit_health() {
@@ -3508,10 +3515,8 @@ report_exit_health() {
 
 # 保存出口参数 → 重建配置 → 重载服务（菜单里三个入口共用）
 apply_exit_reload() {
-    sync_env_locals
     write_env_config || return 1
     render_set || return 1
-    sync_env_locals
     render_and_reload
 }
 
@@ -3640,8 +3645,6 @@ ${GRAY}================= Clash 订阅地址配置 =================${PLAIN}"
                 SUB_TOKEN="$new_token"
                 # 证书模式以 env.conf 持久化的 CERT_MODE 为准（安装时确定，运行期不可变；
                 # 订阅里的 skip-cert-verify 与 scheme 都由它派生）
-                set_env_scene
-                sub_token="$new_token"
                 if ! write_env_config; then
                     echo -e "${RED}订阅参数写入失败，配置未变更。${PLAIN}"
                     read -r -p "按回车键返回..." dummy || true
@@ -3650,13 +3653,13 @@ ${GRAY}================= Clash 订阅地址配置 =================${PLAIN}"
 
                 regen_subscription "$new_token"
 
-                setup_caddy_subscription "$target_host" "$new_token" "$SUB_PORT" "$CERT_MODE"
+                setup_caddy_subscription "${TARGET_HOST:-${CONNECT_HOST:-}}" "$new_token" "$SUB_PORT" "${CERT_MODE:-selfsigned}"
                 # setup_caddy_subscription 末尾已 reload，此处只补监听校验
                 verify_caddy_listening "$SUB_PORT" || true
 
                 echo -e "\n${GREEN}✓ 在线订阅地址已成功更新！${PLAIN}"
-                echo -e "当前在线订阅（Shadowrocket）: ${CYAN}$(sub_scheme)://${target_host}:${SUB_PORT}/${new_token}/links.txt${PLAIN}"
-                echo -e "当前在线订阅（Clash/Mihomo）: ${CYAN}$(sub_scheme)://${target_host}:${SUB_PORT}/${new_token}/config.yaml${PLAIN}"
+                echo -e "当前在线订阅（Shadowrocket）: ${CYAN}$(sub_scheme)://${TARGET_HOST:-${CONNECT_HOST:-}}:${SUB_PORT}/${new_token}/links.txt${PLAIN}"
+                echo -e "当前在线订阅（Clash/Mihomo）: ${CYAN}$(sub_scheme)://${TARGET_HOST:-${CONNECT_HOST:-}}:${SUB_PORT}/${new_token}/config.yaml${PLAIN}"
                 echo -e "${YELLOW}提示: 订阅参数已更新，请在客户端 (如 ClashX.Meta) 中修改端口或更新订阅 URL。${PLAIN}"
                 read -r -p "按回车键返回..." dummy || true
                 load_env
@@ -3676,7 +3679,7 @@ ${GRAY}================= Clash 订阅地址配置 =================${PLAIN}"
                     break
                 done
 
-                set_env_scene "$new_prefix"
+                NODE_PREFIX="$new_prefix"
 
                 if ! write_env_config; then
                     echo -e "${RED}节点前缀写入失败，配置未变更。${PLAIN}"
@@ -3706,8 +3709,6 @@ ${GRAY}================= Clash 订阅地址配置 =================${PLAIN}"
                 fi
                 [[ "$suffixes_input" == "-" ]] && suffixes_input=""
                 DIRECT_SUFFIXES=$(clean_suffixes "$suffixes_input")
-
-                set_env_scene
 
                 if ! write_env_config; then
                     echo -e "${RED}写入失败，配置未变更。${PLAIN}"
@@ -4144,17 +4145,14 @@ build_camo_site() {
         if [[ "$switch_sni" == "1" ]]; then
             local old_sni="${VL_SNI:-}"
             VL_SNI="$domain"
-            # write_env_config 读的是小写场景变量（装配期契约），只改大写 VL_SNI
-            # 不调 set_env_scene 会以「环境变量缺失」中止——这条路径曾经因此必失败。
-            set_env_scene
             if ! write_env_config; then
-                VL_SNI="$old_sni"; set_env_scene
+                VL_SNI="$old_sni"
                 echo -e "${RED}✗ 写入 env 失败，VL_SNI 已回滚为 ${VL_SNI}（站点已建好）${PLAIN}"
                 return 1
             fi
             if ! render_set; then
                 # 配置没落盘：回滚 env，让磁盘状态与运行中的服务保持一致
-                VL_SNI="$old_sni"; set_env_scene
+                VL_SNI="$old_sni"
                 write_env_config >/dev/null 2>&1 || true
                 echo -e "${RED}✗ 配置生成失败，VL_SNI 已回滚为 ${old_sni}（站点文件保留）${PLAIN}"
                 return 1
@@ -4518,7 +4516,6 @@ exit_delete() {
 # 不影响 exit<n>-out 的拨号解析。空值 = 不干预，与历史行为一致。
 outbound_strategy_menu() {
     load_env
-    sync_env_locals
     while true; do
         local cur="${OUTBOUND_STRATEGY:-}" label
         case "$cur" in
@@ -4577,8 +4574,7 @@ outbound_strategy_menu() {
 menu_exit() {
     while true; do
         load_env
-        # env 里统一 EXIT<n>_*，先 sync 再展示
-        sync_env_locals
+        # env 里统一 EXIT<n>_*，展示直接读大写状态
         [ -t 1 ] && clear
         echo -e "${GRAY}=================== 出站管理 ===================${PLAIN}"
         printf '   %s%s%s%s%s\n' "#  " "协议        " "落点                        " "入口(共享)      " "标签"

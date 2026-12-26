@@ -276,6 +276,15 @@ grep -q "^${BBR_MARK}" "$BBR_CONF" || return 0   # 不是自己的，不动
 - **`exit_health_check` 的探活端口动态申请（`bind(("127.0.0.1", 0))`），不再写死 11080**；临时 sing-box 在子 shell 内启动，`trap ... EXIT` 负责 kill + 删临时配置。**trap 里不能写 `exit 0`**：`report_exit_health` 依赖 0/1/2 三态（命中 / 连不通 / 出口 IP 不一致），子 shell 退出码就是函数返回值。不再写 `/tmp/exitprobe.result`（从未有读取方），不一致原因直接打到 stderr。
 - 死函数（`proto_label`、Bash 版 `node_port`、`hydrate_exit_vars`）已删；测试里需要回填槽位内存态时用测试文件内的 `hydrate46` 辅助函数，不要在生产脚本里复活它们。
 
+## 二十一、大写单轨状态模型（env.conf 字段名即变量名）
+
+- **全脚本只有一套状态：`env.conf` 的大写字段**（`NODE_PREFIX`、`CONNECT_HOST`、`VL_SNI`、`EXIT<n>_*` …）。`set_env_scene` / `sync_env_locals` 已删除，不要再引入任何小写镜像变量；`install_node` 的输入草稿统一用 `d_*` 前缀，落盘前一次性赋给大写变量。
+- **`load_env` 末尾调用 `apply_env_defaults()`**：只补读侧真正依赖的两个键——`CONNECT_HOST="${CONNECT_HOST:-${SERVER_IP:-}}"`、`TARGET_HOST="${TARGET_HOST:-$CONNECT_HOST}"`。**不要在这里补 `HY_PORT`/`SUB_PORT`/`CERT_MODE`，也不要归一化 `SERVER_IP`**：老 env 缺这些键时旧语义是「空 = 未配置」，读侧补默认值会让老机器凭空多出 hy2 入站或改掉 `SERVER_IP` 语义。写侧默认值只在 `write_env_config` 的 local 里做。
+- **`write_env_config` 三条硬规则**：
+  1. 归一化/默认值先算在 `local`（`_connect_host`、`_target_host`、`_hy_port` …），校验或 `mv` 失败时**绝不改全局大写变量**；`mv -f` 成功后才回写。
+  2. 可选键（`OPTIONAL_ENV_KEYS`）与槽位字段（`EXIT_SLOT_FIELDS`）统一走 `${!k+x}`：内存已定义（含显式 `""` 清空）写内存值；unset 且旧 env 存在则从旧文件捞回，并经 `_env_recover` 按 `_env_dq` 的逆规则反转义（`printf '%b'`）后再统一 `_env_dq` 写出，避免 `$`/`"`/`\` 被二次转义。各可选键白名单校验保持独立（`OUTBOUND_STRATEGY`/`LINK_FP`/`HY_LISTEN`/`SUB_ENTRIES`）。
+  3. `EXIT<n>_*` 未 `load_env` 时也不得写空：unset 的槽位字段从旧 env 捞回；删槽路径靠 `exit_slot_set ... ""` 显式定义来清空。
+
 ## 验证清单
 
 改完跑仓库里的套件，这是唯一一套（旧的 `/tmp/r22.sh`、`r23b.sh`、`final_verify.sh` 已废弃并删除）：

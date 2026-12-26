@@ -2098,10 +2098,11 @@ ensure_template() {
 }
 
 # 从旧 env 捞回某键的原始值并按 _env_dq 的逆规则反转义（写出阶段会再统一转义）
+# 只还原 \ " $ ` 四个字符；不能用 printf '%b'（会把 \t/\n 展开并漏掉 \$ 等）
 _env_recover() {
     local raw
     raw=$(env_get_kv "$1" 2>/dev/null || true)
-    printf '%b' "$raw"
+    printf '%s' "$raw" | python3 -c 'import re, sys; sys.stdout.write(re.sub(r"\\([\\\"$`])", r"\1", sys.stdin.read()))'
 }
 
 # 写 env.conf 的唯一入口：直接读写大写状态变量（env.conf 字段名即变量名）。
@@ -3458,7 +3459,6 @@ sync_hy2_cert() {
 }
 
 
-# 把大写 env 变量搬进 write_env_config 需要的变量名
 
 # 出口连通性自检 + 结果播报（三态）
 report_exit_health() {
@@ -3475,7 +3475,7 @@ report_exit_health() {
 apply_exit_reload() {
     _txn_begin || return 1
     if ! write_env_config; then
-        _txn_commit
+        _txn_rollback
         return 1
     fi
     if ! render_and_reload; then
@@ -3592,11 +3592,11 @@ ${GRAY}================= Clash 订阅地址配置 =================${PLAIN}"
                     rotated=1
                 fi
 
-                SUB_PORT="$sub_port"
-                SUB_TOKEN="$new_token"
                 # 证书模式以 env.conf 持久化的 CERT_MODE 为准（安装时确定，运行期不可变；
                 # 订阅里的 skip-cert-verify 与 scheme 都由它派生）
                 _txn_begin || { echo -e "${RED}无法创建回滚备份，配置未变更。${PLAIN}"; read -r -p "按回车键返回..." dummy || true; continue; }
+                SUB_PORT="$sub_port"
+                SUB_TOKEN="$new_token"
                 if ! write_env_config; then
                     _txn_rollback
                     echo -e "${RED}订阅参数写入失败，配置未变更。${PLAIN}"
@@ -3652,9 +3652,8 @@ ${GRAY}================= Clash 订阅地址配置 =================${PLAIN}"
                     break
                 done
 
-                NODE_PREFIX="$new_prefix"
-
                 _txn_begin || { echo -e "${RED}无法创建回滚备份，配置未变更。${PLAIN}"; read -r -p "按回车键返回..." dummy || true; continue; }
+                NODE_PREFIX="$new_prefix"
                 if ! write_env_config; then
                     _txn_rollback
                     echo -e "${RED}节点前缀写入失败，配置未变更。${PLAIN}"
@@ -3689,9 +3688,10 @@ ${GRAY}================= Clash 订阅地址配置 =================${PLAIN}"
                     continue
                 fi
                 [[ "$suffixes_input" == "-" ]] && suffixes_input=""
-                DIRECT_SUFFIXES=$(clean_suffixes "$suffixes_input")
-
+                local new_suffixes
+                new_suffixes=$(clean_suffixes "$suffixes_input")
                 _txn_begin || { echo -e "${RED}无法创建回滚备份，配置未变更。${PLAIN}"; read -r -p "按回车键返回..." dummy || true; continue; }
+                DIRECT_SUFFIXES="$new_suffixes"
                 if ! write_env_config; then
                     _txn_rollback
                     echo -e "${RED}写入失败，配置未变更。${PLAIN}"

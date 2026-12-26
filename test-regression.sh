@@ -1625,22 +1625,29 @@ else
     bad "26.4 缺必填键行为异常" "$_r26"
 fi
 
-# 26.5 内存 unset 的 EXIT 字段从旧 env 捞回，含 $ 的凭据不被二次转义
+# 26.5 内存 unset 的 EXIT 字段从旧 env 捞回：$ " \ ` 与字面量 \t 均原样保留，不被二次转义
 G26B="$G26/b.conf"
-printf 'EXIT1_PASS="a\\$b"\nEXIT1_VL_UUID="u-1"\n' > "$G26B"
-( source "$TARGET" >/dev/null 2>&1; set +e
+python3 - "$G26B" <<'PY'
+import sys
+v = 'a$b"c\\d\\t`e'
+enc = v.replace('\\', '\\\\').replace('"', '\\"').replace('$', '\\$').replace('`', '\\`')
+open(sys.argv[1], 'w').write('EXIT1_PASS="%s"\nEXIT1_VL_UUID="u-1"\n' % enc)
+PY
+_r265=$( ( source "$TARGET" >/dev/null 2>&1; set +e
   ENV_FILE="$G26B"
   NODE_PREFIX="SB"; CONNECT_HOST="203.0.113.11"; SERVER_IP="203.0.113.11"
   VL_PORT="443"; VL_SNI="gh.example.com"; VL_UUID="11111111-1111-1111-1111-111111111111"
   VL_PRIVKEY="K"; VL_PUBKEY="P"; VL_SHORTID="ab"; HY_PORT="8443"; HY_PASS="pw"
   SUB_PORT="8444"; SUB_TOKEN="tok"
+  for _v in $(compgen -v EXIT | grep -E '^EXIT[0-9]'); do unset "$_v"; done
   unset EXIT1_PASS EXIT1_VL_UUID
-  write_env_config >/dev/null 2>&1
-)
-if grep -qxF 'EXIT1_PASS="a\$b"' "$G26B" && grep -qxF 'EXIT1_VL_UUID="u-1"' "$G26B"; then
-    ok "26.5 unset 的 EXIT 字段从旧 env 捞回且不二次转义"
+  r=0; write_env_config >/dev/null 2>&1 || r=$?
+  echo "rc=$r"
+) )
+if grep -q '^rc=0$' <<<"$_r265" && grep -qxF 'EXIT1_PASS="a\$b\"c\\d\\t\`e"' "$G26B" && grep -qxF 'EXIT1_VL_UUID="u-1"' "$G26B"; then
+    ok "26.5 unset 的 EXIT 字段从旧 env 捞回且不二次转义（含 \$ \" \\ \` 与字面量 \\t）"
 else
-    bad "26.5 EXIT 字段捞回/转义异常" "$(grep '^EXIT1_PASS=\|^EXIT1_VL_UUID=' "$G26B" | tr '\n' ' ')"
+    bad "26.5 EXIT 字段捞回/转义异常" "$_r265 $(grep '^EXIT1_PASS=\|^EXIT1_VL_UUID=' "$G26B" | tr '\n' ' ')"
 fi
 
 # 26.6 load_env 读侧兜底：缺 TARGET_HOST 补 CONNECT_HOST；缺 HY_PORT 不凭空补 8443

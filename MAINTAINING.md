@@ -31,17 +31,11 @@ sudo -u <服务用户> cat <文件> >/dev/null && echo 可读 || echo 不可读
 
 ## 三、回滚必须验证「回滚后真的恢复了」
 
-`render_and_reload` 里的配置回滚写了很久，实际从未生效：
+历史教训：旧 `render_and_reload` 里的回滚在 `write_singbox_config` 已经覆盖正式配置之后才 `cp` 备份，备份到的是刚写的坏配置，回滚等于把坏配置复制回自己，从未生效。
 
-```bash
-write_singbox_config   # mv 覆盖正式配置，坏配置已落盘
-write_env_config
-render_and_reload      # 到这里才 cp 备份 —— 备份的是刚写的坏配置
-```
+现在的回滚是事务式的（`_txn_begin` / `_txn_commit` / `_txn_rollback`，见 §二十二）：**写盘前**把 `env.conf` 与 `config.json` 备份到同目录 0600 临时文件；**提交点 = sing-box 重启/启动成功**（纯订阅菜单是订阅渲染 + Caddy 监听校验成功）。提交点之前任何一步失败 → 同时恢复两个文件并重读 env；若事务开始前服务原本 active 且已经尝试过重启，再用旧配置补一次 `systemctl restart`。提交点之后失败不回滚（避免「env 旧、运行态新」）。回归 57.1–57.3 用桩制造 check 失败 / restart 首次失败 / 提交点后失败，字节级断言恢复结果。
 
-回滚等于把坏配置复制回自己。验证方法很简单：造一个必定失败的状态，跑一遍，看最终文件内容。
-
-现在已删除该逻辑，改为报错并提示重装。`update_singbox_core` 的内核回滚是有效的（先备份旧二进制再装新的），保留。
+`update_singbox_core` 的内核回滚是有效的（先备份旧二进制再装新的），保留。
 
 内核升级现在还会按 GitHub API 返回的 asset `digest` 校验安装包：校验发生在解压与替换之前，不符就中止且现网二进制不动。备份二进制显式 `chmod 755`——`cp` 覆盖已存在的同名文件时不改权限，回滚会得到不可执行的内核。
 
@@ -178,7 +172,7 @@ grep -q "^${BBR_MARK}" "$BBR_CONF" || return 0   # 不是自己的，不动
 **脚本升级拆成三个子项，不要再用「拉最新 → 直接重装」的单一路径。** 菜单 5 现在是：
 
 - **更新脚本**：先取 `main` 的最新 commit SHA（GitHub API），再拉 `<sha>/simple-box.sh` 不可变路径。直接拉 `raw/main` 不行：CDN 忽略客户端 `Cache-Control`，query string 也不保证穿透旧缓存，刚 push 完可能拿到旧内容把脚本静默降级。API 失败/限流才回退 `raw/main` 并提示。
-- **仅重渲染**：`render_set` + `render_and_reload`，不联网、不走安装向导。
+- **仅重渲染**：`render_and_reload`（单次渲染链路，见 §二十二），不联网、不走安装向导。
 - **完整重装**：安装向导，凭据默认沿用。
 
 两条实现约束，改动时别丢：
@@ -241,12 +235,12 @@ grep -q "^${BBR_MARK}" "$BBR_CONF" || return 0   # 不是自己的，不动
 `PROTO_SET`（env.conf）= 这台机器装了哪些协议，取值只能是 `PROTOCOLS` 的非空子集。安装向导第一问决定它、重装默认沿用，**运行期没有任何路径改它**。
 
 - 已删除：`proto_enable_reality` / `proto_enable_hy2` / `disable_protocol` / `menu_protocol` / `current_set` / `regen_from_scope`，主菜单不再有「入站管理」（3–8 前移为 2–7）。要增删协议就重跑安装，凭证默认沿用、客户端订阅不用改。
-- 渲染：`render_set` 无参、只读 `PROTO_SET`；`write_singbox_config` 仍是唯一写入口（35.1）。`regen_subscription` 仍以 `config.json` 的 inbound 为准——配置是集合的产物，渲染失败会表现为「订阅少一条」，而不是「订阅指向没人监听的端口」。
+- 渲染：`render_config_from_env` / `render_subs_from_env` 都无参、只读 `env.conf`；`render_py --config` 只在 `render_config_from_env` 里调用（35.1）。订阅渲染以 `config.json` 的 inbound 为准（`--active-inbounds`，§二十二）——配置是集合的产物，渲染失败会表现为「订阅少一条」，而不是「订阅指向没人监听的端口」。
 - 安装期检查只有两处，都不写配置：`reality_target_check`（站点证书可用 / 有站点时 Reality 必须占 443 / 无站点时探测外部 SNI 的 TLS 1.3 + h2）、`hy2_cert_sync`（域名模式缺证书即中止，不回退自签）。
 - **翻转状态不落库。** 没有 `SITE_FILE` / `FLIP_HOST` 字段，`FLIP_PORT` 是常量 `9443`；唯一入口是 `flip_site <on|off> <域名>`——现场用 `site_file_for` 解析站点，改完 `caddy validate`，失败还原文件并 reload。没有站点（外部 SNI）时它什么都不做、返回 0。
 - **换伪装域名、或把 Reality 从集合里去掉时，旧站点必须搬回公网 443。** 翻转是站点块上的状态，不跟 env 走：`install_node` 在写 env 之前按**旧的 `VL_SNI`** 现场解析站点，不一致就 `flip_site off <旧域名>`，否则站点永久留在回环上，公网 443 空着（探测者拿到 connection refused，比不伪装更可疑）。
 - 面板：不在集合里的协议显示 `[未安装]`；在集合内但配置缺 inbound 显示 `[配置缺失]`（= 渲染失败，重装）。
-- 套件 15.13–15.15（三种集合）、16.x（安装期检查）、27.x（`PROTO_SET` 只由 `ask_proto_set` 与 `write_env_config` 赋值）、35.6 守这些。变异自检：让 `render_set` 无视集合、删掉 env 落库行、让 `hy2_cert_sync` 缺证书放行，三处都应变红。
+- 套件 15.13–15.15（三种集合）、16.x（安装期检查）、27.x（`PROTO_SET` 只由 `ask_proto_set` 与 `write_env_config` 赋值）、35.6 守这些。变异自检：让渲染无视 `PROTO_SET`、删掉 env 落库行、让 `hy2_cert_sync` 缺证书放行，三处都应变红。
 - 存量节点（env 里没有 `PROTO_SET`）默认按「两个都装」跑，换脚本不需要改 env；这个字段会在下一次写 env（改订阅参数 / 重装）时补上。
 
 ## 十八、出站地址族策略是运行期的显式选择
@@ -256,8 +250,8 @@ grep -q "^${BBR_MARK}" "$BBR_CONF" || return 0   # 不是自己的，不动
 - **只作用 `direct` 出站**：`build_config` 给 `direct` 加 `domain_resolver`，`exit<n>-out` 一个字段都不加，链式拨号行为不变（51.2 守）。
 - **加了 `dns.servers` 就同时写 `route.default_domain_resolver`（保守做法）**：1.14 起 outbound 用域名地址依赖解析器，entry 机的出口落点全是域名（`*.ducto.net`）。实测只加 `dns.servers`、不写默认解析器也能过 check——「只配一个 DNS server 时内核自动拿它当默认」；但那条捷径在多 server 时失效。反方向更硬：只写 `default_domain_resolver` 而没有同名 server tag 是 `FATAL: default domain resolver not found`。所以两者同时写：`dns` 提供解析器，`route.default_domain_resolver` 显式绑定。
 - **取值白名单写两层**：`write_env_config` 写库前拒绝（51.6），`build_config` 渲染前拒绝（51.4）。非法值在 sing-box 1.14 不是警告，是 `FATAL: unknown domain strategy`，等于节点起不来。
-- **重写 env.conf 必须保留**：走 `DIRECT_SUFFIXES` 同一条「从旧文件捞回」路径（51.5 守）。新键不加进 `state_overlay_args` 的话，菜单改一次别的参数就丢。这两个键都用 `${VAR+x}` 判定「未定义」而不是 `-z`：unset 才捞回旧值，显式空串（菜单选「默认」/ 输入 `-`）必须覆盖清空（51.8 / 52.1 守）。
-- **菜单入口在「2. 出站管理」→ 5**，不动主菜单与既有子项编号（§5）；保存走 `apply_exit_reload`——0 槽的落地机会因为它内部串了 `render_set` 而正确重建 config，用 `render_and_reload` 会漏渲染。
+- **重写 env.conf 必须保留**：走 `DIRECT_SUFFIXES` 同一条「从旧文件捞回」路径（51.5 守）。新键不加进 `OPTIONAL_ENV_KEYS` 的话，菜单改一次别的参数就丢。这些键都用 `${VAR+x}` 判定「未定义」而不是 `-z`：unset 才捞回旧值，显式空串（菜单选「默认」/ 输入 `-`）必须覆盖清空（51.8 / 52.1 守）。
+- **菜单入口在「2. 出站管理」→ 5**，不动主菜单与既有子项编号（§5）；保存走 `apply_exit_reload`（`write_env_config` → `render_and_reload` 单次渲染，事务包裹，§二十二）。
 - **探活只在菜单里做一次**（`curl -6 … api6.ipify.org`），渲染路径保持确定性、无网络依赖（§四、§十）。探活失败只是黄字提示 + `confirm_yes` 二次确认，不拦。
 - 存量节点：env 里没有该键 = 默认行为，换脚本不需要改 env；第一次在菜单里保存时补上。
 
@@ -285,6 +279,37 @@ grep -q "^${BBR_MARK}" "$BBR_CONF" || return 0   # 不是自己的，不动
   2. 可选键（`OPTIONAL_ENV_KEYS`）与槽位字段（`EXIT_SLOT_FIELDS`）统一走 `${!k+x}`：内存已定义（含显式 `""` 清空）写内存值；unset 且旧 env 存在则从旧文件捞回，并经 `_env_recover` 按 `_env_dq` 的逆规则反转义（`printf '%b'`）后再统一 `_env_dq` 写出，避免 `$`/`"`/`\` 被二次转义。各可选键白名单校验保持独立（`OUTBOUND_STRATEGY`/`LINK_FP`/`HY_LISTEN`/`SUB_ENTRIES`）。
   3. `EXIT<n>_*` 未 `load_env` 时也不得写空：unset 的槽位字段从旧 env 捞回；删槽路径靠 `exit_slot_set ... ""` 显式定义来清空。
 
+## 二十二、单次渲染链路与事务边界（胶水层已删除）
+
+**`env.conf` 是渲染的唯一输入源**。`overlay_env` / `state_overlay_args` / `prepare_env` / `render_env` / `write_singbox_config` / `generate_full_client_config` / `apply_exit_config` / `persist_exit_vars` / `render_set` / `regen_subscription` 已全部删除；不要再以「内存态先渲染、后落盘」为理由加回临时 env 副本。
+
+**唯一链路（`_render_and_reload`）**：
+
+1. `ensure_all_slot_creds`：遍历 `exit_active_slots` 调 `exit_slot_creds`（生成即 `env_put_kv` 落盘，fail-closed：`$ENV_FILE` 不存在直接报错）
+2. `render_config_from_env`：`render_py --env $ENV_FILE --config $CONF_FILE`，**全流程只写一次 `config.json`**；443 翻转目标现场用 `site_file_for` 派生，总是显式传 `--handshake-host/--handshake-port`（CLI 无条件覆盖 env，杜绝残留 `VL_HANDSHAKE_*` 生效）
+3. `sing-box check` → 启动/重启 `sing-box`（**事务提交点**）
+4. `render_subs_from_env`：`ensure_template || true` → `ensure_all_slot_creds` → `render_py --env $ENV_FILE --web $WEB_DIR ... --active-inbounds "$(current_inbounds)"`
+5. `setup_caddy_subscription` + `verify_caddy_listening`
+
+**渲染器契约**：
+
+- `--active-inbounds` 区分 `None` 与 `""`：传了（含空串）就按 `config.json` 实际存在的 inbound tag 过滤 `provs` 与 `slot_protos`；`""`（`$CONF_FILE` 缺失或解析失败）→ 0 个节点（含槽位），策略组只剩 `DIRECT`；不传（None）按 `PROTO_SET` 渲染。回归 57.4 守这条。
+- `--web` 分支先做非空校验（`SUB_TOKEN`、`VL_UUID`、`VL_PUBKEY`、`VL_SHORTID`、`HY_PASS`、`CONNECT_HOST/SERVER_IP`），任一缺失 `SystemExit` 拒绝写盘（空 token 不再写到 web 根目录）。`--config` 单独渲染不受这条约束。
+- Hy2 订阅的有效 SNI 统一为 `TARGET_HOST or srv`（不读 `HY_DOMAIN`），同时用于 `sni:` / `?sni=` 与 `insecure=` 的 `is_ip()` 判定。
+- `Env` 解析同时接受 `KEY="value"` 与 `KEY=value`（老 env / 手改 env 可能是裸值；旧 overlay 会重新加引号，直读 env 必须等价识别，现网 sdde/sdhk 就是裸 `NODE_PREFIX=`）。
+- `_write` 用同目录临时文件 + `os.replace`，三件套不存在半写窗口。
+
+**事务（`_txn_begin` / `_txn_commit` / `_txn_rollback`）**：
+
+- 覆盖入口：`apply_exit_reload`、`build_camo_site` 切 SNI、`menu_sub_module` 三个分支。`_txn_begin` 在 `write_env_config` 与 `ensure_all_slot_creds` **之前**备份 `env.conf` 与 `config.json`（同目录 0600、登记 `TMP_CLEANUP`），并记录服务当时是否 active。
+- 提交点：`_render_and_reload` 在 sing-box 重启/启动成功后置 `_TXN_COMMITTED=1`；纯订阅菜单在 `render_subs_from_env` + `setup_caddy_subscription` + `verify_caddy_listening` 全部成功后由调用方 `_txn_commit`。
+- 提交点之前失败：`_txn_rollback` 原子恢复 `env.conf` + `config.json`、`ENV_LOADED=""` 后重读 env；**只有事务开始前 sing-box 为 active 且已尝试过重启**时才补一次旧配置 `systemctl restart`（原本 inactive 不重启）。
+- 提交点之后失败：不回滚（`_txn_rollback` 见 `_TXN_COMMITTED=1` 只清理备份），报错提示排查后跑 `simbo regen`。
+- `_txn_commit` 显式 `rm -f` 备份文件并清空 `_TXN_*`；备份不残留。
+- 回归 57.1–57.4：用沙箱内核桩制造 check 失败 / restart 首次失败 / 提交点后 `render_subs_from_env` 失败，字节级断言 env/config 的恢复或保持。
+
+**测试夹具说明**：`test-regression.sh` 顶部有一组测试专用 shim（`render_env` / `render_set` / `apply_exit_config` / `generate_full_client_config` / `regen_subscription` / `write_singbox_config`），只负责把「内存/覆盖 → 临时 env → 调真实 `render_py`」；生产脚本里不得复活这些函数（26.1 守）。新行为断言（35/49/54/55/57）直接调生产函数或 `render_py`。
+
 ## 验证清单
 
 改完跑仓库里的套件，这是唯一一套（旧的 `/tmp/r22.sh`、`r23b.sh`、`final_verify.sh` 已废弃并删除）：
@@ -295,7 +320,7 @@ cd ~/Simple-Box && sudo TARGET_SCRIPT=$PWD/simple-box.sh bash test-regression.sh
 
 带 `caddy` / `mihomo` 的机器会多跑 15.20/15.21 与 31.10（缺二进制则跳过），计数以当次输出为准。全部通过才算完成。
 
-第 35 组把几条「机械不变式」变成了红灯，不再靠记性：配置只能从 `render_set` 进 `write_singbox_config`、`render_set` 的调用方必须补 `apply_exit_config`/`render_and_reload`、清 `ENV_LOADED` 只能发生在 `write_env_config`、`mktemp` 要登记 `TMP_CLEANUP`、每个 `menu*` 循环都要能在 stdin 关闭时退出。新增路径时如果踩到这几条，先看断言名字，不要改断言去迁就实现。
+第 35 组把几条「机械不变式」变成了红灯，不再靠记性：`render_py --config` 只能在 `render_config_from_env` 里、`render_py --web` 只能在 `render_subs_from_env` 里、`render_config_from_env` 只能由 `_render_and_reload` 调用、清 `ENV_LOADED` 只能发生在 `write_env_config`（写后必清）、`mktemp` 要登记 `TMP_CLEANUP`、每个 `menu*` 循环都要能在 stdin 关闭时退出。新增路径时如果踩到这几条，先看断言名字，不要改断言去迁就实现。
 
 ## 提交粒度
 

@@ -1307,18 +1307,6 @@ clean_suffixes() {
 # 依赖 bash 动态作用域：调用方的 local 变量在函数内可见，无需显式传 13 个参数。
 # 参数错位只可能发生在这里一处，调用点全部是单行。
 #   $1 可选：指定 token（token 轮换时传新值），缺省用调用方的 $sub_token
-regen_subscription() {
-    local _token="${1:-${SUB_TOKEN:-}}"
-    # 端口存在 ≠ 协议启用：以 config.json 里的 inbound 为准，
-    # 否则停用协议后任何一次重建都会把它又写回订阅。
-    local _vl_port="${VL_PORT:-}" _hy_port="${HY_PORT:-}"
-    set_has "vless-reality-in" || _vl_port=""
-    set_has "hy2-in" || _hy_port=""
-    generate_full_client_config \
-        "${TARGET_HOST:-${CONNECT_HOST:-${SERVER_IP:-}}}" "$_token" "${NODE_PREFIX:-}" "${CONNECT_HOST:-${SERVER_IP:-}}" \
-        "$_vl_port" "${VL_UUID:-}" "${VL_SNI:-}" "${VL_PUBKEY:-}" "${VL_SHORTID:-}" \
-        "$_hy_port" "${HY_PASS:-}"
-}
 
 # 组装客户端订阅与独立链接
 
@@ -1373,44 +1361,6 @@ validate_sub_entries() {
 proto_tag()   { case "$1" in reality) echo "vless-reality-in" ;; hy2) echo "hy2-in" ;; esac; }
 proto_human() { case "$1" in reality) echo "Reality" ;; hy2) echo "Hysteria2" ;; esac; }
 
-generate_full_client_config() {
-    local domain_or_ip="${1:-}" token="${2:-}" node_prefix="${3:-}" server_ip="${4:-}"
-    local vl_port="${5:-}" user_uuid="${6:-}" vl_sni="${7:-}"
-    local vl_pubkey="${8:-}" vl_shortid="${9:-}" hy_port="${10}" hy_password="${11}"
-
-    # 入参校验：这些字段任一为空都会生成一份「看起来正常但连不上」的订阅，
-    # 且 mihomo -t 照样通过（空 server / 空 uuid 都是合法 YAML）。必须显式拦截。
-    local _missing=""
-    [[ -z "$token" ]] && _missing+=" token"
-    [[ -z "$server_ip" ]] && _missing+=" server_ip"
-    [[ -z "$user_uuid" ]] && _missing+=" user_uuid"
-    [[ -z "$vl_pubkey" ]] && _missing+=" vl_pubkey"
-    [[ -z "$vl_shortid" ]] && _missing+=" vl_shortid"
-    [[ -z "$hy_password" ]] && _missing+=" hy_password"
-    if [[ -n "$_missing" ]]; then
-        echo -e "${RED}内部错误: 订阅生成参数缺失 (${_missing# })，已中止（未写入任何文件）。${PLAIN}" >&2
-        return 1
-    fi
-
-    mkdir -p "${WEB_DIR}/${token}" || return 1
-    ensure_template || true
-
-    local n
-    for n in $(exit_active_slots); do
-        exit_slot_env "$n"
-        exit_slot_creds "$n" || return 1
-    done
-    local ov
-    ov=$(prepare_env \
-        "HY_DOMAIN=$domain_or_ip" "SUB_TOKEN=$token" "NODE_PREFIX=$node_prefix" \
-        "SERVER_IP=$server_ip" "VL_PORT=$vl_port" "VL_UUID=$user_uuid" \
-        "VL_SNI=$vl_sni" "VL_PUBKEY=$vl_pubkey" "VL_SHORTID=$vl_shortid" \
-        "HY_PORT=$hy_port" "HY_PASS=$hy_password") || return 1
-    render_py --env "$ov" --web "$WEB_DIR" --template "$TEMPLATE_FILE" --cert-dir "${CERT_DIR:-/etc/sing-box/cert}"
-    local rc=$?
-    rm -f "$ov"
-    return $rc
-}
 
 install_simbo_command() {
     local share_dir="/usr/local/share/simple-box"
@@ -1633,10 +1583,6 @@ regen_config() {
     done
 
     echo -e "正在重渲染配置与订阅..."
-    if ! render_set; then
-        echo -e "${RED}写入 config.json 失败，未改动运行态。${PLAIN}"
-        return 1
-    fi
     if ! render_and_reload; then
         echo -e "${RED}应用失败（配置已落盘，服务可能仍是旧的）。备份: ${backup_dir}${PLAIN}"
         return 1
@@ -1704,9 +1650,20 @@ class Env:
     def __init__(self, path):
         self.path = pathlib.Path(path)
         raw = self.path.read_text()
-        pairs = re.findall(r'^([A-Z0-9_]+)="(.*)"$', raw, re.M)
-        # 反转义 _env_dq 的四种转义；否则密码里的 " 和 $ 会带着反斜杠进配置
-        self.kv = {k: re.sub(r'\\([\\"$`])', r'\1', v) for k, v in pairs}
+        # 支持 KEY="value" 与 KEY=value 两种写法（老 env / 手改 env 可能是裸值；
+        # 旧 overlay 路径会经 _env_dq 重新加引号，直读 env 必须等价识别）
+        kv = {}
+        for line in raw.splitlines():
+            m = re.match(r'^([A-Z0-9_]+)=(.*)$', line)
+            if not m:
+                continue
+            k, v = m.group(1), m.group(2)
+            if len(v) >= 2 and v.startswith('"') and v.endswith('"'):
+                v = v[1:-1]
+                # 反转义 _env_dq 的四种转义；否则密码里的 " 和 $ 会带着反斜杠进配置
+                v = re.sub(r'\\([\\"$`])', r'\1', v)
+            kv[k] = v
+        self.kv = kv
 
     def get(self, key, default=""):
         return self.kv.get(key, default)
@@ -1739,12 +1696,18 @@ def slot_type(slot):
     return "ss2022" if t in ("ss", "ss2022", "shadowsocks") else "hy2"
 
 
-def build_config(env, cert_dir=DEFAULT_CERT_DIR):
-    """生成与历史实现逐字节等价的 config.json 结构。"""
+def build_config(env, cert_dir=DEFAULT_CERT_DIR, handshake_host=None, handshake_port=None):
+    """生成与历史实现逐字节等价的 config.json 结构。
+
+    handshake_host / handshake_port 由 CLI 显式传入时无条件覆盖（443 翻转目标不落 env）；
+    未传（None）才回落到 env 里的 VL_HANDSHAKE_* / VL_SNI / 443。
+    """
     vl_port = env.get("VL_PORT")
     hy_port = env.get("HY_PORT")
-    handshake_host = env.get("VL_HANDSHAKE_HOST") or env.get("VL_SNI")
-    handshake_port = int(env.get("VL_HANDSHAKE_PORT") or 443)
+    if handshake_host is None:
+        handshake_host = env.get("VL_HANDSHAKE_HOST") or env.get("VL_SNI")
+    if handshake_port is None:
+        handshake_port = int(env.get("VL_HANDSHAKE_PORT") or 443)
     provs = env.protocols()
 
     inbounds = []
@@ -1889,12 +1852,15 @@ def proxy_block(env, proto, name, port, slot=None, server=None):
                 f"    client-fingerprint: chrome\n")
     pw = slot["HY_PW"] if slot else env.get("HY_PASS")
     skip = "false" if env.get("CERT_MODE") == "domain" else "true"
+    # 有效 Hy2 SNI：TARGET_HOST 优先，缺省退回连接地址（与历史 generate_full_client_config
+    # 的 HY_DOMAIN=$target_host 覆盖语义等价；env.HY_DOMAIN 不参与订阅 SNI）。
+    hy_sni = env.get("TARGET_HOST") or srv
     return (f'  - name: "{name}"\n'
             f"    type: hysteria2\n"
             f"    server: {srv}\n"
             f"    port: {port}\n"
             f'    password: {json.dumps(pw, ensure_ascii=False)}\n'
-            f"    sni: {env.get('HY_DOMAIN') or srv}\n"
+            f"    sni: {hy_sni}\n"
             f"    skip-cert-verify: {skip}\n")
 
 
@@ -1908,27 +1874,44 @@ def link_line(env, proto, name, port, slot=None, server=None):
                 "&type=tcp&flow=xtls-rprx-vision&sni=%s&sid=%s#%s"
                 % (uuid, srv, port, env.get("VL_PUBKEY"), fp_key, fp, env.get("VL_SNI"), env.get("VL_SHORTID"), name))
     pw = slot["HY_PW"] if slot else env.get("HY_PASS")
-    ins = "1" if (env.get("CERT_MODE") != "domain" or is_ip(env.get("HY_DOMAIN") or srv)) else "0"
+    hy_sni = env.get("TARGET_HOST") or srv
+    ins = "1" if (env.get("CERT_MODE") != "domain" or is_ip(hy_sni)) else "0"
     return "hy2://%s@%s:%s/?sni=%s&insecure=%s#%s" % (
-        pw, srv, port, env.get("HY_DOMAIN") or srv, ins, name)
+        pw, srv, port, hy_sni, ins, name)
 
 
 def node_port(env, proto):
     return env.get("VL_PORT") if proto == "reality" else env.get("HY_PORT")
 
 
-def slot_protos(env, slot):
-    ps = [p for p in env.protocols() if node_port(env, p)]
+PROTO_TAG = {"reality": "vless-reality-in", "hy2": "hy2-in"}
+
+
+def slot_protos(env, slot, provs=None):
+    ps = [p for p in (provs if provs is not None else env.protocols()) if node_port(env, p)]
     # SS-2022 出站只承载 TCP；入口只暴露 Reality 用户，不再给 Hy2 分配凭据。
     if slot_type(slot) == "ss2022" or slot.get("TCP_ONLY") == "true":
         ps = [p for p in ps if p == "reality"]
     return ps
 
 
-def render_subscriptions(env, web_root, template_path):
+def render_subscriptions(env, web_root, template_path, active_inbounds=None):
     token = env.get("SUB_TOKEN")
     prefix = env.get("NODE_PREFIX")
+    # 入参校验（仅订阅路径）：任一为空都会生成「看起来正常但连不上」的订阅，
+    # 空 token 还会写到 web 根目录。必须显式拦截。
+    srv_chk = env.get("CONNECT_HOST") or env.get("SERVER_IP")
+    missing = [k for k in ("SUB_TOKEN", "VL_UUID", "VL_PUBKEY", "VL_SHORTID", "HY_PASS") if not env.get(k)]
+    if not srv_chk:
+        missing.append("CONNECT_HOST/SERVER_IP")
+    if missing:
+        raise SystemExit("订阅生成参数缺失: " + " ".join(missing) + "（未写入任何文件）")
     provs = [p for p in env.protocols() if node_port(env, p)]
+    # --active-inbounds：以 config.json 里实际存在的 inbound 为准（MAINTAINING §17）。
+    # 传了（含 ""）就按白名单过滤；None 表示调用方没给，按 PROTO_SET 渲染。
+    if active_inbounds is not None:
+        allowed = set(active_inbounds.split())
+        provs = [p for p in provs if PROTO_TAG.get(p) in allowed]
     slots = env.active_slots()
     entries = parse_entries(env)
     # base 节点：SUB_ENTRIES 为空 → 单入口（历史行为）；非空 → 每条目 × 每协议一条
@@ -1946,7 +1929,7 @@ def render_subscriptions(env, web_root, template_path):
     for p, name, port, esrv in base_nodes:
         prov_lines.append(proxy_block(env, p, name, port, server=esrv))
     for n, s in slots:
-        for p in slot_protos(env, s):
+        for p in slot_protos(env, s, provs):
             prov_lines.append(proxy_block(env, p, f"{prefix}-{PROTO_LABEL[p]}-{s['LABEL']}", node_port(env, p), s))
     provider = "".join(prov_lines)
     _write(outdir / "provider.yaml", tidy_proxies(provider))
@@ -1956,7 +1939,7 @@ def render_subscriptions(env, web_root, template_path):
     for p, name, port, esrv in base_nodes:
         links.append(link_line(env, p, name, port, server=esrv))
     for n, s in slots:
-        for p in slot_protos(env, s):
+        for p in slot_protos(env, s, provs):
             links.append(link_line(env, p, f"{prefix}-{PROTO_LABEL[p]}-{s['LABEL']}", node_port(env, p), s))
     _write(outdir / "links.txt", "\n\n".join(links) + "\n")
 
@@ -1986,7 +1969,7 @@ def render_subscriptions(env, web_root, template_path):
     for p, name, port, esrv in base_nodes:
         body += proxy_block(env, p, name, port, server=esrv)
     for n, s in slots:
-        for p in slot_protos(env, s):
+        for p in slot_protos(env, s, provs):
             body += proxy_block(env, p, f"{prefix}-{PROTO_LABEL[p]}-{s['LABEL']}", node_port(env, p), s)
     body += '\nproxy-groups:\n  - name: "📌节点选择"\n    type: select\n    proxies:\n'
     for p in provs:
@@ -1996,7 +1979,7 @@ def render_subscriptions(env, web_root, template_path):
         for n, s in slots:
             # 与 proxies 段同一判据：ss2022 / TCP_ONLY 槽只出 Reality 节点，
             # 漏了会让 config.yaml 的 proxy-groups 引用不存在的节点（Mihomo 导入直接失败）。
-            if p not in slot_protos(env, s):
+            if p not in slot_protos(env, s, provs):
                 continue
             body += f'      - "{prefix}-{PROTO_LABEL[p]}-{s["LABEL"]}"\n'
     body += '      - "DIRECT"\n'
@@ -2004,8 +1987,19 @@ def render_subscriptions(env, web_root, template_path):
 
 
 def _write(path, text):
-    path.write_text(text)
-    os.chmod(path, 0o644)
+    # 同目录临时文件 + os.replace：中途失败不留半截产物
+    path = pathlib.Path(path)
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def insert_rules(tpl, rule_lines):
@@ -2053,11 +2047,14 @@ def main():
     ap.add_argument("--web")
     ap.add_argument("--template", default="/etc/sing-box/template.yaml")
     ap.add_argument("--cert-dir", default=DEFAULT_CERT_DIR)
+    ap.add_argument("--handshake-host")
+    ap.add_argument("--handshake-port", type=int)
+    ap.add_argument("--active-inbounds", default=None)
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
 
     env = Env(a.env)
-    cfg = build_config(env, a.cert_dir)
+    cfg = build_config(env, a.cert_dir, a.handshake_host, a.handshake_port)
     text = json.dumps(cfg, ensure_ascii=False, indent=2)
     if a.dry_run:
         print(text)
@@ -2070,7 +2067,7 @@ def main():
         os.replace(tmp, a.config)
         print(f"config: {a.config}")
     if a.web:
-        render_subscriptions(env, a.web, a.template)
+        render_subscriptions(env, a.web, a.template, a.active_inbounds)
         print(f"subscriptions: {a.web}")
 
 
@@ -2078,73 +2075,6 @@ if __name__ == "__main__":
     main()
 
 RENDER_PY_EOF
-}
-
-# overlay_env KEY=VAL ...：把若干键覆盖到 env.conf 的临时副本，输出副本路径。
-overlay_env() {
-    local pairf out k v
-    # 覆盖键值先过 _env_dq 转义，再交给 python 写文件：既不进 argv（/proc/<pid>/cmdline），
-    # 也不会把 $(...) 这类内容原样落进 env.conf（下次 load_env 会执行）。
-    pairf=$(mktemp "$(dirname "$CONF_FILE")/.env.pairs.XXXXXX") || return 1
-    chmod 600 "$pairf" 2>/dev/null
-    TMP_CLEANUP+=("$pairf")
-    for v in "$@"; do
-        printf '%s=%s\n' "${v%%=*}" "$(_env_dq "${v#*=}")"
-    done > "$pairf" || { rm -f "$pairf"; return 1; }
-
-    out=$(mktemp "$(dirname "$CONF_FILE")/.env.overlay.XXXXXX") || { rm -f "$pairf"; return 1; }
-    chmod 600 "$out" 2>/dev/null
-    TMP_CLEANUP+=("$out")
-    python3 - "$ENV_FILE" "$out" "$pairf" <<'PY'
-import pathlib, re, sys
-src, out, pairf = sys.argv[1], sys.argv[2], sys.argv[3]
-p = pathlib.Path(src)
-txt = p.read_text() if p.exists() else ""
-for line in pathlib.Path(pairf).read_text().splitlines():
-    if not line.strip():
-        continue
-    k, v = line.split("=", 1)          # v 已由 _env_dq 转义，原样入文件
-    new_line = f'{k}="{v}"'
-    if any(l.startswith(k + "=") for l in txt.splitlines()):
-        txt = re.sub(rf"^{re.escape(k)}=.*$", lambda m: new_line, txt, count=1, flags=re.M)
-    else:
-        txt = txt.rstrip("\n") + "\n" + new_line + "\n"
-pathlib.Path(out).write_text(txt)
-PY
-    rm -f "$pairf"
-    [[ -s "$out" ]] || return 1
-    printf '%s' "$out"
-}
-
-# state_overlay_args：把内存里的全局状态铺成 KEY=VAL 列表（非空才覆盖 env 文件）。
-state_overlay_args() {
-    local v n f
-    for v in PROTO_SET VL_PORT VL_SNI VL_UUID VL_PRIVKEY VL_PUBKEY VL_SHORTID \
-             HY_PORT HY_PASS HY_DOMAIN CONNECT_HOST NODE_PREFIX SERVER_IP CERT_MODE \
-             DIRECT_SUFFIXES SUB_TOKEN EXIT_SLOTS_MAX OUTBOUND_STRATEGY LINK_FP SUB_ENTRIES HY_LISTEN; do
-        [[ -n "${!v+x}" ]] && printf '%s=%s\n' "$v" "${!v:-}"
-    done
-    for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
-        for f in TYPE METHOD SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
-            v="EXIT${n}_${f}"
-            [[ -n "${!v+x}" ]] && printf '%s=%s\n' "$v" "${!v:-}"
-        done
-    done
-    # 443 翻转：VL_SNI 在本机 Caddy 里有站点块 → 回落 127.0.0.1:FLIP_PORT，
-    # 否则直接用该域名（外部 SNI）。派生值不落 env。
-    local hs="${VL_HANDSHAKE_HOST:-}" hsp="${VL_HANDSHAKE_PORT:-}"
-    if [[ -z "$hs" && -n "${VL_SNI:-}" ]] && site_file_for "$VL_SNI" >/dev/null 2>&1; then
-        hs="127.0.0.1"; hsp="${hsp:-$FLIP_PORT}"
-    fi
-    [[ -n "$hs" ]] && printf 'VL_HANDSHAKE_HOST=%s\nVL_HANDSHAKE_PORT=%s\n' "$hs" "${hsp:-443}"
-}
-
-# prepare_env [KEY=VAL ...]：产出「env + 内存状态 + 显式覆盖」的临时文件路径。
-prepare_env() {
-    local -a kv=()
-    local line
-    while IFS= read -r line; do [[ -n "$line" ]] && kv+=("$line"); done < <(state_overlay_args)
-    overlay_env "${kv[@]}" "$@"
 }
 
 # ensure_template：订阅模板缺失时补齐。模板决定 TUN/DNS/Sniffer/分流，
@@ -2165,29 +2095,6 @@ ensure_template() {
             -o "$TEMPLATE_FILE" 2>/dev/null || true
     fi
     [[ -f "$TEMPLATE_FILE" ]]
-}
-
-# render_env [KEY=VAL ...]：重建 config.json；RENDER_WEB 非空时连订阅一起。
-render_env() {
-    local ov; ov=$(prepare_env "$@") || return 1
-    render_py --env "$ov" --config "$CONF_FILE" --template "$TEMPLATE_FILE" \
-        --cert-dir "${CERT_DIR:-/etc/sing-box/cert}" ${RENDER_WEB:+--web "$RENDER_WEB"}
-    local rc=$?
-    rm -f "$ov"
-    return $rc
-}
-
-write_singbox_config() {
-    local vl_port="${1:-}" vl_sni="${2:-}" user_uuid="${3:-}" vl_privkey="${4:-}" vl_shortid="${5:-}"
-    local hy_port="${6:-}" hy_password="${7:-}"
-    # 第 8/9 个参数给「443 翻转」用：回落目标（默认自身域名 + 443）
-    local vl_hs="${8:-$vl_sni}" vl_hs_port="${9:-443}"
-
-    render_env \
-        "VL_PORT=$vl_port" "VL_SNI=$vl_sni" "VL_UUID=$user_uuid" \
-        "VL_PRIVKEY=$vl_privkey" "VL_SHORTID=$vl_shortid" \
-        "HY_PORT=$hy_port" "HY_PASS=$hy_password" \
-        "VL_HANDSHAKE_HOST=$vl_hs" "VL_HANDSHAKE_PORT=$vl_hs_port"
 }
 
 # 从旧 env 捞回某键的原始值并按 _env_dq 的逆规则反转义（写出阶段会再统一转义）
@@ -2373,18 +2280,107 @@ render_and_reload() {
     return "$_rc"
 }
 
+# 确保所有活跃槽的凭据已生成并落盘（fail-closed：env 必须已存在）
+ensure_all_slot_creds() {
+    [[ -n "${ENV_FILE:-}" && -f "$ENV_FILE" ]] || {
+        echo -e "${RED}内部错误: ${ENV_FILE:-env.conf} 不存在，无法生成槽位凭据。${PLAIN}" >&2
+        return 1
+    }
+    local n
+    for n in $(exit_active_slots); do
+        exit_slot_env "$n"
+        exit_slot_creds "$n" || return 1
+    done
+}
+
+# 渲染 config.json 的唯一入口：env.conf 是唯一输入源。
+# 443 翻转目标现场派生（不落 env）：VL_SNI 在本机 Caddy 里有站点块 → 127.0.0.1:FLIP_PORT，
+# 否则 VL_SNI:443。两个参数总是显式传，避免回落到 env 里可能残留的 VL_HANDSHAKE_*。
+render_config_from_env() {
+    local hs="${VL_SNI:-}" hsp=443
+    if proto_in_set reality && [[ -n "${VL_SNI:-}" ]] && site_file_for "$VL_SNI" >/dev/null 2>&1; then
+        hs="127.0.0.1"; hsp="$FLIP_PORT"
+    fi
+    render_py --env "$ENV_FILE" --config "$CONF_FILE" --template "$TEMPLATE_FILE" \
+        --cert-dir "${CERT_DIR:-/etc/sing-box/cert}" \
+        --handshake-host "$hs" --handshake-port "$hsp"
+}
+
+# 渲染三份订阅产物的唯一入口：以 config.json 里实际存在的 inbound 过滤协议（MAINTAINING §17）。
+render_subs_from_env() {
+    ensure_template || true
+    ensure_all_slot_creds || return 1
+    render_py --env "$ENV_FILE" --web "$WEB_DIR" --template "$TEMPLATE_FILE" \
+        --cert-dir "${CERT_DIR:-/etc/sing-box/cert}" --active-inbounds "$(current_inbounds)"
+}
+
+# 事务：改 env + 立即应用 的入口在写盘前备份 env/config.json；提交点之前失败回滚两个文件。
+# 提交点 = sing-box 重启/启动成功（纯订阅菜单由调用方在 render_subs + Caddy 成功后标记）。
+_txn_begin() {
+    _TXN_ENV_BAK=""; _TXN_CONF_BAK=""; _TXN_COMMITTED=0; _TXN_RESTART_TRIED=0
+    # 记录事务开始前服务是否在运行：只有原本 active，回滚后才补一次旧配置 restart
+    _TXN_WAS_ACTIVE=0
+    systemctl is-active --quiet sing-box 2>/dev/null && _TXN_WAS_ACTIVE=1
+    if [[ -f "$ENV_FILE" ]]; then
+        _TXN_ENV_BAK=$(mktemp "$(dirname "$ENV_FILE")/.env.bak.XXXXXX") || return 1
+        cp -p "$ENV_FILE" "$_TXN_ENV_BAK" && chmod 600 "$_TXN_ENV_BAK" || { rm -f "$_TXN_ENV_BAK"; return 1; }
+        TMP_CLEANUP+=("$_TXN_ENV_BAK")
+    fi
+    if [[ -f "$CONF_FILE" ]]; then
+        _TXN_CONF_BAK=$(mktemp "$(dirname "$CONF_FILE")/.conf.bak.XXXXXX") || {
+            rm -f "$_TXN_ENV_BAK"; _TXN_ENV_BAK=""; return 1; }
+        cp -p "$CONF_FILE" "$_TXN_CONF_BAK" || {
+            rm -f "$_TXN_CONF_BAK" "$_TXN_ENV_BAK"; _TXN_CONF_BAK=""; _TXN_ENV_BAK=""; return 1; }
+        TMP_CLEANUP+=("$_TXN_CONF_BAK")
+    fi
+    return 0
+}
+
+# 提交：丢弃备份（提交点之后不再回滚）。
+_txn_commit() {
+    local _f
+    for _f in "${_TXN_ENV_BAK:-}" "${_TXN_CONF_BAK:-}"; do
+        [[ -n "$_f" ]] && rm -f "$_f"
+    done
+    _TXN_ENV_BAK=""; _TXN_CONF_BAK=""; _TXN_COMMITTED=1
+    return 0
+}
+
+# 回滚：仅在提交点之前生效；恢复 env.conf 与 config.json，并重读 env。
+# 若已经尝试过 systemctl restart，再用旧配置重启一次；仍拉不起则明确告警。
+_txn_rollback() {
+    if [[ "${_TXN_COMMITTED:-0}" == "1" ]]; then
+        _txn_commit   # 提交点之后失败：不回滚，只清理备份
+        return 0
+    fi
+    local _restart_old="${_TXN_RESTART_TRIED:-0}"
+    if [[ -n "${_TXN_ENV_BAK:-}" && -f "$_TXN_ENV_BAK" ]]; then
+        mv -f "$_TXN_ENV_BAK" "$ENV_FILE"
+        _TXN_ENV_BAK=""
+    fi
+    if [[ -n "${_TXN_CONF_BAK:-}" && -f "$_TXN_CONF_BAK" ]]; then
+        mv -f "$_TXN_CONF_BAK" "$CONF_FILE"
+        _TXN_CONF_BAK=""
+    fi
+    ENV_LOADED=""; load_env || true
+    if [[ "$_restart_old" == "1" && "${_TXN_WAS_ACTIVE:-0}" == "1" ]]; then
+        systemctl restart sing-box 2>/dev/null || \
+            echo -e "${RED}已还原 env.conf/config.json，但用旧配置重启 sing-box 失败，服务当前未运行，请查看: journalctl -u sing-box -n 30${PLAIN}" >&2
+    fi
+    _TXN_COMMITTED=1
+    return 0
+}
+
 _render_and_reload() {
     if [[ ! -x /usr/local/bin/sing-box ]]; then
         echo -e "${RED}未找到 sing-box 内核，无法应用配置。${PLAIN}"
         return 1
     fi
 
-    # 不做配置回滚：调用方已经用 write_singbox_config 把新配置 mv 到正式位置，
-    # 此处再备份只会备份到「刚写入的新配置」，回滚等于把坏配置复制回自己。
-    # 与其保留一个假的保护，不如直接失败并要求重装（重装会用同一份输入重建）。
     # 调用方是 `_render_and_reload || _rc=$?`，处于 || 左侧时 set -e 整体失效，
     # 所以每一步都必须显式接返回值，否则 fail-closed 会被吞掉继续重启服务。
-    apply_exit_config || return 1
+    ensure_all_slot_creds || return 1
+    render_config_from_env || return 1
 
     if ! /usr/local/bin/sing-box check -c "$CONF_FILE" >/dev/null 2>&1; then
         echo -e "${RED}sing-box 配置校验失败，服务未启动。${PLAIN}"
@@ -2393,6 +2389,7 @@ _render_and_reload() {
         return 1
     fi
 
+    _TXN_RESTART_TRIED=1
     if systemctl is-active --quiet sing-box 2>/dev/null; then
         systemctl restart sing-box 2>/dev/null || { echo -e "${RED}sing-box 重启失败，请查看: journalctl -u sing-box -n 30${PLAIN}"; return 1; }
     else
@@ -2403,8 +2400,10 @@ _render_and_reload() {
         echo -e "${RED}sing-box 未能进入运行状态，请查看: journalctl -u sing-box -n 30${PLAIN}"
         return 1
     fi
+    # 提交点：sing-box 已用新配置运行。之后失败不回滚 env/config（避免「env 旧、运行态新」）。
+    _TXN_COMMITTED=1
 
-    regen_subscription || return 1
+    render_subs_from_env || return 1
 
     # setup_caddy_subscription 末尾已经 reload 过一次 Caddy，这里不再重复调用，
     # 只补一次监听校验（热重载后端口偶尔要几百毫秒才起来）。
@@ -2912,11 +2911,6 @@ EOF
     # 大写字段一律从刚落盘的 env 回读：内存里再维护一套赋值，漏一行就会写坏订阅。
     load_env || { echo -e "${RED}回读 ${ENV_FILE} 失败，安装中止。${PLAIN}"; return 1; }
 
-    # 按冻结的集合一次渲染（不再分协议各渲染一次、各重启一次）
-    if ! render_set; then
-        echo -e "${RED}配置生成失败，安装中止。${PLAIN}"
-        return 1
-    fi
     # 站点必须在 sing-box 抢 443 之前让出端口（Caddy 还占着时重启会 bind 失败）
     if proto_in_set reality; then
         if ! flip_site on "$VL_SNI"; then
@@ -2924,6 +2918,7 @@ EOF
             return 1
         fi
     fi
+    # 按冻结的集合一次渲染（credentials → config → 重启 → 订阅 → Caddy，全流程只写一次 config.json）
     if ! render_and_reload; then
         echo -e "${RED}配置应用失败，安装中止。${PLAIN}"
         return 1
@@ -2948,7 +2943,7 @@ show_clash_snippet() {
         load_env
         local prov="${WEB_DIR}/${SUB_TOKEN}/provider.yaml"
         if [[ ! -s "$prov" ]]; then
-            regen_subscription "${SUB_TOKEN:-}" >/dev/null 2>&1 || true
+            render_subs_from_env >/dev/null 2>&1 || true
         fi
         if [[ ! -s "$prov" ]]; then
             echo -e "${RED}未生成订阅文件，请先重建配置${PLAIN}"
@@ -2985,7 +2980,7 @@ show_links() {
 
     # 链接不再手拼：直接重建订阅（生成器含链式节点），再展示 links.txt，
     # 保证「菜单里看到的」= 「客户端拉到的」。
-    regen_subscription "${SUB_TOKEN:-}" >/dev/null 2>&1 || true
+    render_subs_from_env >/dev/null 2>&1 || true
     local web_links="${WEB_DIR}/${SUB_TOKEN}/links.txt"
     if [[ ! -s "$web_links" ]]; then
         echo -e "${RED}未生成链接文件，请先重建配置${PLAIN}"
@@ -3304,46 +3299,9 @@ exit_slot_tag() {
 }
 
 # 按槽位给 config.json 追加「链式入口 + 出口」；无启用槽时一个字节都不改
-apply_exit_config() {
-    [[ -f "$CONF_FILE" ]] || return 0
-    local n
-    # 1) 凭据先定型（缺失的生成并落盘）；
-    # 2) 把内存里的 EXIT<n>_* 状态刷回 env，让 env 始终是渲染的单一事实来源；
-    # 3) 渲染。
-    persist_exit_vars || return 1          # 内存状态先落盘：之后一切以 env 为准
-    for n in $(exit_active_slots); do
-        exit_slot_env "$n"
-        exit_slot_creds "$n" || return 1
-    done
-    persist_exit_vars || return 1          # 新生成的凭据再刷一次
-    render_env
-}
 
 
 # 把当前内存中的槽位字段写回 env.conf（未设置的变量不动）。
-persist_exit_vars() {
-    [[ -n "${ENV_FILE:-}" ]] || return 0
-    [[ -f "$ENV_FILE" ]] || return 0
-    local n f v
-    local -a ovr=()
-    for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
-        for f in TYPE METHOD SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
-            v="EXIT${n}_${f}"
-            [[ -n "${!v+x}" ]] && ovr+=("$v=${!v:-}")
-        done
-    done
-    [[ ${#ovr[@]} -gt 0 ]] || return 0
-    local ov tmp rc
-    ov=$(overlay_env "${ovr[@]}") || return 1
-    cmp -s "$ov" "$ENV_FILE" && { rm -f "$ov"; return 0; }
-    # 同目录 mktemp(0600) + mv：中途打断时 env.conf 保持完整，权限也不会掉
-    tmp=$(mktemp "${ENV_FILE}.tmp.XXXXXX") || { rm -f "$ov"; return 1; }
-    TMP_CLEANUP+=("$tmp")
-    cat "$ov" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$ENV_FILE"
-    rc=$?
-    rm -f "$ov"
-    return $rc
-}
 
 _builtin_digest() {
     case "${1:-}:${2:-}" in
@@ -3515,25 +3473,19 @@ report_exit_health() {
 
 # 保存出口参数 → 重建配置 → 重载服务（菜单里三个入口共用）
 apply_exit_reload() {
-    write_env_config || return 1
-    render_set || return 1
-    render_and_reload
+    _txn_begin || return 1
+    if ! write_env_config; then
+        _txn_commit
+        return 1
+    fi
+    if ! render_and_reload; then
+        _txn_rollback
+        return 1
+    fi
+    _txn_commit
 }
 
 # 按 env.conf 里冻结的集合写 config.json。集合是安装期常量，这里只读不判断开关。
-render_set() {
-    local vl_p="" hy_p=""
-    proto_in_set reality && vl_p="$VL_PORT"
-    proto_in_set hy2 && hy_p="$HY_PORT"
-    # 翻转不落库：VL_SNI 在本机 Caddy 里有站点块 → 回落 127.0.0.1:FLIP_PORT，
-    # 否则直接用该域名（外部 SNI）。只有这一个判据。
-    local hs="${VL_SNI:-}" hsp="443"
-    if proto_in_set reality && [[ -n "${VL_SNI:-}" ]] && site_file_for "$VL_SNI" >/dev/null 2>&1; then
-        hs="127.0.0.1"; hsp="$FLIP_PORT"
-    fi
-    write_singbox_config "$vl_p" "${VL_SNI:-}" "${VL_UUID:-}" "${VL_PRIVKEY:-}" "${VL_SHORTID:-}" \
-        "$hy_p" "${HY_PASS:-}" "$hs" "$hsp"
-}
 
 # ---------------------------------------------------------------- 安装期的协议检查
 # 协议集合冻结后，这两个函数是「启用某协议」唯一剩下的检查入口：只在 install_node
@@ -3634,28 +3586,48 @@ ${GRAY}================= Clash 订阅地址配置 =================${PLAIN}"
 
                 local old_token="$SUB_TOKEN"
                 local new_token="$SUB_TOKEN"
+                local rotated=0
                 if [[ "${rotate_token,,}" == "y" ]]; then
                     new_token=$(openssl rand -hex 12)
-                    [[ -n "${old_token:-}" ]] && rm -rf "${WEB_DIR:?}/${old_token:?}"
-                    mkdir -p "${WEB_DIR}/${new_token}"
-                    echo -e "${YELLOW}Token 已轮换为新路径，旧 Token 链接已销毁。${PLAIN}"
+                    rotated=1
                 fi
 
                 SUB_PORT="$sub_port"
                 SUB_TOKEN="$new_token"
                 # 证书模式以 env.conf 持久化的 CERT_MODE 为准（安装时确定，运行期不可变；
                 # 订阅里的 skip-cert-verify 与 scheme 都由它派生）
+                _txn_begin || { echo -e "${RED}无法创建回滚备份，配置未变更。${PLAIN}"; read -r -p "按回车键返回..." dummy || true; continue; }
                 if ! write_env_config; then
+                    _txn_rollback
                     echo -e "${RED}订阅参数写入失败，配置未变更。${PLAIN}"
                     read -r -p "按回车键返回..." dummy || true
                     continue
                 fi
 
-                regen_subscription "$new_token"
+                if ! render_subs_from_env; then
+                    _txn_rollback
+                    [[ "$rotated" == "1" ]] && rm -rf "${WEB_DIR:?}/${new_token:?}"
+                    echo -e "${RED}订阅生成失败，已还原旧订阅参数。${PLAIN}"
+                    read -r -p "按回车键返回..." dummy || true
+                    continue
+                fi
 
                 setup_caddy_subscription "${TARGET_HOST:-${CONNECT_HOST:-}}" "$new_token" "$SUB_PORT" "${CERT_MODE:-selfsigned}"
-                # setup_caddy_subscription 末尾已 reload，此处只补监听校验
-                verify_caddy_listening "$SUB_PORT" || true
+                # setup_caddy_subscription 末尾已 reload，此处补监听校验；失败则连同 env 一起回滚
+                if ! verify_caddy_listening "$SUB_PORT"; then
+                    _txn_rollback
+                    setup_caddy_subscription "${TARGET_HOST:-${CONNECT_HOST:-}}" "${SUB_TOKEN:-}" "${SUB_PORT:-8444}" "${CERT_MODE:-selfsigned}"
+                    [[ "$rotated" == "1" ]] && rm -rf "${WEB_DIR:?}/${new_token:?}"
+                    echo -e "${RED}订阅站监听校验失败，已还原旧订阅参数。${PLAIN}"
+                    read -r -p "按回车键返回..." dummy || true
+                    continue
+                fi
+                _txn_commit
+                # 提交成功后才销毁旧 token 目录：失败回滚时旧链接仍然有效
+                if [[ "$rotated" == "1" && -n "${old_token:-}" ]]; then
+                    rm -rf "${WEB_DIR:?}/${old_token:?}"
+                    echo -e "${YELLOW}Token 已轮换为新路径，旧 Token 链接已销毁。${PLAIN}"
+                fi
 
                 echo -e "\n${GREEN}✓ 在线订阅地址已成功更新！${PLAIN}"
                 echo -e "当前在线订阅（Shadowrocket）: ${CYAN}$(sub_scheme)://${TARGET_HOST:-${CONNECT_HOST:-}}:${SUB_PORT}/${new_token}/links.txt${PLAIN}"
@@ -3664,6 +3636,7 @@ ${GRAY}================= Clash 订阅地址配置 =================${PLAIN}"
                 read -r -p "按回车键返回..." dummy || true
                 load_env
                 ;;
+
             2)
                 echo -e "\n${YELLOW}=== 重置节点名称前缀 ===${PLAIN}"
                 echo -e "${CYAN}前缀用于节点显示名，如 HK-TCP、US-UDP。${PLAIN}"
@@ -3681,13 +3654,21 @@ ${GRAY}================= Clash 订阅地址配置 =================${PLAIN}"
 
                 NODE_PREFIX="$new_prefix"
 
+                _txn_begin || { echo -e "${RED}无法创建回滚备份，配置未变更。${PLAIN}"; read -r -p "按回车键返回..." dummy || true; continue; }
                 if ! write_env_config; then
+                    _txn_rollback
                     echo -e "${RED}节点前缀写入失败，配置未变更。${PLAIN}"
                     read -r -p "按回车键返回..." dummy || true
                     continue
                 fi
 
-                regen_subscription
+                if ! render_subs_from_env; then
+                    _txn_rollback
+                    echo -e "${RED}订阅生成失败，节点前缀已还原。${PLAIN}"
+                    read -r -p "按回车键返回..." dummy || true
+                    continue
+                fi
+                _txn_commit
 
                 echo -e "\n${GREEN}✓ 节点名称前缀已更新为: ${new_prefix}${PLAIN}"
                 echo -e "提示: 订阅链接保持不变，客户端点击「更新订阅」即可同步新节点名。"
@@ -3710,13 +3691,21 @@ ${GRAY}================= Clash 订阅地址配置 =================${PLAIN}"
                 [[ "$suffixes_input" == "-" ]] && suffixes_input=""
                 DIRECT_SUFFIXES=$(clean_suffixes "$suffixes_input")
 
+                _txn_begin || { echo -e "${RED}无法创建回滚备份，配置未变更。${PLAIN}"; read -r -p "按回车键返回..." dummy || true; continue; }
                 if ! write_env_config; then
+                    _txn_rollback
                     echo -e "${RED}写入失败，配置未变更。${PLAIN}"
                     read -r -p "按回车键返回..." dummy || true
                     continue
                 fi
 
-                regen_subscription
+                if ! render_subs_from_env; then
+                    _txn_rollback
+                    echo -e "${RED}订阅生成失败，直连设置已还原。${PLAIN}"
+                    read -r -p "按回车键返回..." dummy || true
+                    continue
+                fi
+                _txn_commit
 
                 echo -e "\n${GREEN}✓ 自有域名直连设置已保存${PLAIN}"
                 if [[ -n "$DIRECT_SUFFIXES" ]]; then
@@ -4145,25 +4134,26 @@ build_camo_site() {
         if [[ "$switch_sni" == "1" ]]; then
             local old_sni="${VL_SNI:-}"
             VL_SNI="$domain"
+            _txn_begin || { VL_SNI="$old_sni"; echo -e "${RED}✗ 无法创建回滚备份，VL_SNI 未改动${PLAIN}"; return 1; }
             if ! write_env_config; then
-                VL_SNI="$old_sni"
+                _txn_rollback
                 echo -e "${RED}✗ 写入 env 失败，VL_SNI 已回滚为 ${VL_SNI}（站点已建好）${PLAIN}"
                 return 1
             fi
-            if ! render_set; then
-                # 配置没落盘：回滚 env，让磁盘状态与运行中的服务保持一致
-                VL_SNI="$old_sni"
-                write_env_config >/dev/null 2>&1 || true
-                echo -e "${RED}✗ 配置生成失败，VL_SNI 已回滚为 ${old_sni}（站点文件保留）${PLAIN}"
-                return 1
-            fi
             if ! render_and_reload; then
-                # 配置已按新 SNI 落盘，此时回滚 env 只会造成「env 旧、配置新」的第二种错位
-                echo -e "${RED}✗ env 已切到 ${domain}，但 sing-box 未成功重载${PLAIN}"
-                echo -e "${YELLOW}  磁盘配置是新的，运行中的进程可能仍是旧的${PLAIN}"
-                echo -e "${YELLOW}  先看 journalctl -u sing-box -n 30，修好后重跑菜单「伪装站点」重建${PLAIN}"
+                if [[ "${_TXN_COMMITTED:-0}" == "1" ]]; then
+                    # 提交点（sing-box 重启成功）之后失败：不回滚，避免「env 旧、运行态新」
+                    _txn_commit
+                    echo -e "${RED}✗ env 已切到 ${domain}，但订阅或 Caddy 未成功更新${PLAIN}"
+                    echo -e "${YELLOW}  先看 journalctl -u sing-box -n 30 与 caddy 日志，修好后重跑「simbo regen」${PLAIN}"
+                else
+                    _txn_rollback
+                    echo -e "${RED}✗ 配置应用失败，VL_SNI 已回滚为 ${VL_SNI}（站点文件保留）${PLAIN}"
+                fi
                 return 1
             fi
+            _txn_commit
+
             echo -e "${GREEN}✓ Reality 伪装域名已切换为 ${domain}（回落 ${FLIP_PORT}）${PLAIN}"
             echo -e "${RED}  所有客户端必须重新拉订阅：SNI 已变，旧订阅会握手失败${PLAIN}"
             if [[ -n "$old_sni" ]] && site_file_for "$old_sni" >/dev/null 2>&1; then

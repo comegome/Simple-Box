@@ -53,12 +53,157 @@ if [[ $RC -eq 0 ]]; then ok "source 成功（入口守卫已跳过）"; else bad
 
 for fn in trim_string validate_port validate_domain is_ipv4 valid_host_or_ip classify_domain_input ver_ge \
           cert_covers_domain harden_private_key issue_cert_bundle issue_self_signed_cert \
-          fetch_latest_script reinstall_with_latest write_singbox_config \
-          verify_cloudflare_token prompt_cf_token; do
+          fetch_latest_script reinstall_with_latest render_config_from_env render_subs_from_env \
+          ensure_all_slot_creds verify_cloudflare_token prompt_cf_token; do
     if declare -F "$fn" >/dev/null 2>&1; then ok "函数已定义: $fn"; else bad "函数缺失: $fn"; fi
 done
 
 set +e   # 后续测试自行判定，不因单条失败中断
+
+# ---------- 测试夹具：旧入口（overlay/render_env/apply_exit_config 等）已从生产脚本删除 ----------
+# 这些 shim 只负责把「内存状态 / 覆盖项」写进临时 env，再调用真正的 render_py，
+# 断言仍落在产物与退出码上；生产入口本身由 35/49/54/55 等组断言。
+_SHIM_TMP=$(mktemp -d)
+
+# _t_merge_env <src_env> <out> [KEY=VAL ...]：按 _env_dq 转义后覆盖/追加到临时 env 副本
+_t_merge_env() {
+    local src="$1" out="$2"; shift 2
+    local pair; pair=$(mktemp "$_SHIM_TMP/pair.XXXXXX")
+    local v
+    for v in "$@"; do printf '%s=%s\n' "${v%%=*}" "$(_env_dq "${v#*=}")"; done > "$pair"
+    python3 - "$src" "$out" "$pair" <<'PY'
+import pathlib, re, sys
+src, out, pair = sys.argv[1:4]
+p = pathlib.Path(src); txt = p.read_text() if p.exists() else ""
+for line in pathlib.Path(pair).read_text().splitlines():
+    if not line.strip():
+        continue
+    k, v = line.split("=", 1)
+    nl = f'{k}="{v}"'
+    if any(l.startswith(k + "=") for l in txt.splitlines()):
+        txt = re.sub(rf"^{re.escape(k)}=.*$", lambda m: nl, txt, count=1, flags=re.M)
+    else:
+        txt = txt.rstrip("\n") + "\n" + nl + "\n"
+pathlib.Path(out).write_text(txt)
+PY
+    rm -f "$pair"
+}
+
+# 把内存里的全局状态铺成 KEY=VAL（等价于已删除的 state_overlay_args）
+_t_state_args() {
+    local v n f
+    for v in PROTO_SET VL_PORT VL_SNI VL_UUID VL_PRIVKEY VL_PUBKEY VL_SHORTID \
+             HY_PORT HY_PASS HY_DOMAIN CONNECT_HOST TARGET_HOST NODE_PREFIX SERVER_IP CERT_MODE \
+             DIRECT_SUFFIXES SUB_TOKEN EXIT_SLOTS_MAX OUTBOUND_STRATEGY LINK_FP SUB_ENTRIES HY_LISTEN; do
+        [[ -n "${!v+x}" ]] && printf '%s=%s\n' "$v" "${!v:-}"
+    done
+    for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
+        for f in TYPE METHOD SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
+            v="EXIT${n}_${f}"
+            [[ -n "${!v+x}" ]] && printf '%s=%s\n' "$v" "${!v:-}"
+        done
+    done
+}
+
+_t_hs_args() {
+    _T_HS="${VL_SNI:-}"; _T_HSP=443
+    if [[ -n "${VL_SNI:-}" ]] && [[ " ${PROTO_SET:-reality hy2} " == *" reality "* ]] \
+       && site_file_for "$VL_SNI" >/dev/null 2>&1; then
+        _T_HS="127.0.0.1"; _T_HSP="${FLIP_PORT:-9443}"
+    fi
+}
+
+render_env() {   # [KEY=VAL ...]：env + 覆盖项 → config.json（RENDER_WEB 非空时连订阅）
+    local ov; ov=$(mktemp "$_SHIM_TMP/renv.XXXXXX")
+    _t_merge_env "$ENV_FILE" "$ov" "$@"
+    render_py --env "$ov" --config "$CONF_FILE" --template "${TEMPLATE_FILE:-$SCRIPT_DIR/tests/golden/template.yaml}" \
+        --cert-dir "${CERT_DIR:-/etc/sing-box/cert}" ${RENDER_WEB:+--web "$RENDER_WEB"}
+    local rc=$?; rm -f "$ov"; return $rc
+}
+
+render_set() {   # 内存状态 → 临时 env → config.json（等价旧 render_set 无参语义）
+    local ov; ov=$(mktemp "$_SHIM_TMP/rs.XXXXXX")
+    local -a kv=(); mapfile -t kv < <(_t_state_args)
+    _t_merge_env "$ENV_FILE" "$ov" "${kv[@]}"
+    _t_hs_args
+    render_py --env "$ov" --config "$CONF_FILE" --template "${TEMPLATE_FILE:-}" \
+        --cert-dir "${CERT_DIR:-/etc/sing-box/cert}" --handshake-host "$_T_HS" --handshake-port "$_T_HSP"
+    local rc=$?; rm -f "$ov"; return $rc
+}
+
+write_singbox_config() {   # 旧签名：位置参数 → 覆盖 env → config.json
+    local vl_port="${1:-}" vl_sni="${2:-}" user_uuid="${3:-}" vl_privkey="${4:-}" vl_shortid="${5:-}"
+    local hy_port="${6:-}" hy_password="${7:-}" vl_hs="${8:-$vl_sni}" vl_hs_port="${9:-443}"
+    local ov; ov=$(mktemp "$_SHIM_TMP/wsc.XXXXXX")
+    _t_merge_env "$ENV_FILE" "$ov" \
+        "VL_PORT=$vl_port" "VL_SNI=$vl_sni" "VL_UUID=$user_uuid" "VL_PRIVKEY=$vl_privkey" \
+        "VL_SHORTID=$vl_shortid" "HY_PORT=$hy_port" "HY_PASS=$hy_password" \
+        "VL_HANDSHAKE_HOST=$vl_hs" "VL_HANDSHAKE_PORT=$vl_hs_port"
+    render_py --env "$ov" --config "$CONF_FILE" --template "${TEMPLATE_FILE:-}" \
+        --cert-dir "${CERT_DIR:-/etc/sing-box/cert}" --handshake-host "$vl_hs" --handshake-port "$vl_hs_port"
+    local rc=$?; rm -f "$ov"; return $rc
+}
+
+apply_exit_config() {   # 内存槽位 → 写回 env（等价旧 persist_exit_vars）→ config.json
+    [[ -f "$CONF_FILE" ]] || return 0
+    local n
+    for n in $(exit_active_slots); do exit_slot_env "$n"; exit_slot_creds "$n" || return 1; done
+    local -a kv=(); mapfile -t kv < <(_t_state_args)
+    local ov; ov=$(mktemp "$_SHIM_TMP/aec.XXXXXX")
+    _t_merge_env "$ENV_FILE" "$ov" "${kv[@]}"
+    cp -f "$ov" "$ENV_FILE" && chmod 600 "$ENV_FILE" 2>/dev/null || true
+    _t_hs_args
+    render_py --env "$ENV_FILE" --config "$CONF_FILE" --template "${TEMPLATE_FILE:-}" \
+        --cert-dir "${CERT_DIR:-/etc/sing-box/cert}" --handshake-host "$_T_HS" --handshake-port "$_T_HSP"
+    local rc=$?; rm -f "$ov"; return $rc
+}
+
+generate_full_client_config() {   # 旧签名 → 覆盖项写临时 env → render_py --web
+    local domain_or_ip="${1:-}" token="${2:-}" node_prefix="${3:-}" server_ip="${4:-}"
+    local vl_port="${5:-}" user_uuid="${6:-}" vl_sni="${7:-}" vl_pubkey="${8:-}" vl_shortid="${9:-}"
+    local hy_port="${10:-}" hy_password="${11:-}"
+    local _missing=""
+    [[ -z "$token" ]] && _missing+=" token"
+    [[ -z "$server_ip" ]] && _missing+=" server_ip"
+    [[ -z "$user_uuid" ]] && _missing+=" user_uuid"
+    [[ -z "$vl_pubkey" ]] && _missing+=" vl_pubkey"
+    [[ -z "$vl_shortid" ]] && _missing+=" vl_shortid"
+    [[ -z "$hy_password" ]] && _missing+=" hy_password"
+    if [[ -n "$_missing" ]]; then
+        echo "内部错误: 订阅生成参数缺失 (${_missing# })，已中止（未写入任何文件）。" >&2
+        return 1
+    fi
+    mkdir -p "${WEB_DIR}/${token}" || return 1
+    local _n46
+    for _n46 in $(exit_active_slots); do
+        exit_slot_env "$_n46"
+        exit_slot_creds "$_n46" || return 1
+    done
+    local ov; ov=$(mktemp "$_SHIM_TMP/gfc.XXXXXX")
+    local -a st=(); mapfile -t st < <(_t_state_args)
+    _t_merge_env "$ENV_FILE" "$ov" "${st[@]}"
+    _t_merge_env "$ov" "$ov" \
+        "HY_DOMAIN=$domain_or_ip" "SUB_TOKEN=$token" "NODE_PREFIX=$node_prefix" "SERVER_IP=$server_ip" \
+        "VL_PORT=$vl_port" "VL_UUID=$user_uuid" "VL_SNI=$vl_sni" "VL_PUBKEY=$vl_pubkey" "VL_SHORTID=$vl_shortid" \
+        "HY_PORT=$hy_port" "HY_PASS=$hy_password"
+    render_py --env "$ov" --web "$WEB_DIR" --template "${TEMPLATE_FILE:-}" --cert-dir "${CERT_DIR:-/etc/sing-box/cert}"
+    local rc=$?; rm -f "$ov"; return $rc
+}
+
+regen_subscription() {   # 旧入口：以 config.json 实际 inbound 为准重建订阅
+    local token="${1:-${SUB_TOKEN:-}}"
+    local -a ovr=("SUB_TOKEN=$token")
+    set_has "vless-reality-in" || ovr+=("VL_PORT=")
+    set_has "hy2-in" || ovr+=("HY_PORT=")
+    local ov; ov=$(mktemp "$_SHIM_TMP/rsu.XXXXXX")
+    local -a st=(); mapfile -t st < <(_t_state_args)
+    _t_merge_env "$ENV_FILE" "$ov" "${st[@]}"
+    _t_merge_env "$ov" "$ov" "${ovr[@]}"
+    render_py --env "$ov" --web "$WEB_DIR" --template "${TEMPLATE_FILE:-}" \
+        --cert-dir "${CERT_DIR:-/etc/sing-box/cert}" --active-inbounds "$(current_inbounds)"
+    local rc=$?; rm -f "$ov"; return $rc
+}
+
 
 # ---------- 3. 本次提交的 5 项修复 ----------
 group "3. 本次提交修复项验证"
@@ -456,23 +601,23 @@ else
     bad "Caddy reload 调用点异常" "越界函数: $(echo $_reload_stray)"
 fi
 
-# 10.2 发布订阅的动作序列：render_and_reload 自己生成；install_node 委托给协议模块
+# 10.2 发布订阅的动作序列：render_and_reload 自己渲染订阅并建站点；install_node 委托给重载
 _body=$(awk '/^_render_and_reload\(\)/ {p=1} p {print} p && /^}/ && NR>1 {exit}' "$TARGET")
-_has_gen=$(grep -cE 'regen_subscription|generate_full_client_config' <<<"$_body")
+_has_gen=$(grep -cE 'render_subs_from_env|render_config_from_env' <<<"$_body")
 _has_setup=$(grep -c 'setup_caddy_subscription' <<<"$_body")
-if [[ "$_has_gen" -ge 1 && "$_has_setup" -ge 1 ]]; then
-    ok "render_and_reload 含 generate + setup_caddy"
+if [[ "$_has_gen" -ge 2 && "$_has_setup" -ge 1 ]]; then
+    ok "render_and_reload 含单次渲染（config + 订阅）+ setup_caddy"
 else
-    bad "render_and_reload 缺少发布订阅的关键步骤" "generate=${_has_gen} setup=${_has_setup}"
+    bad "render_and_reload 缺少发布订阅的关键步骤" "render=${_has_gen} setup=${_has_setup}"
 fi
 
-# install_node 不再自己写配置/订阅：按冻结集合调 render_set，再交给 render_and_reload
+# install_node 不再自己写配置/订阅：站点让位后交给 render_and_reload 一次渲染
 _ibody=$(awk '/^install_node\(\)/ {p=1} p {print} p && /^}/ && NR>1 {exit}' "$TARGET")
-if grep -qE '^[[:space:]]+(if ! )?render_set' <<<"$_ibody" && grep -q 'render_and_reload' <<<"$_ibody" \
+if grep -q 'render_and_reload' <<<"$_ibody" && ! grep -qE '^[[:space:]]+(if ! )?render_set' <<<"$_ibody" \
    && ! grep -q 'proto_enable_' <<<"$_ibody"; then
-    ok "install_node 按集合渲染一次（订阅站由 render_and_reload 内部建）"
+    ok "install_node 由 render_and_reload 一次渲染（不再先 render_set）"
 else
-    bad "install_node 写路径不对" "render_set=$(grep -cE '^\s+render_set' <<<"$_ibody") reload=$(grep -cE '^\s+render_and_reload' <<<"$_ibody")"
+    bad "install_node 写路径不对" "reload=$(grep -cE '^\s+render_and_reload' <<<"$_ibody") render_set=$(grep -cE '^\s+render_set' <<<"$_ibody")"
 fi
 
 # 10.2 端口跳跃已整体移除：订阅里不得再出现 ports / mport
@@ -481,23 +626,20 @@ if grep -qE 'ports:|mport=' "$TARGET"; then
 else
     ok "订阅里已无 ports / mport（端口跳跃移除）"
 fi
-# 订阅只有一个生产者：generate_full_client_config 只能被 regen_subscription 调用。
-# 这是真正的不变式；下面那条计数只是「已知触发点没被悄悄删掉」的旁证。
-_producer_calls=$(grep -cE '^[[:space:]]+generate_full_client_config' "$TARGET" || true)
-_producer_in_regen=$(awk '/^regen_subscription\(\)/,/^}/' "$TARGET" | grep -c 'generate_full_client_config' || true)
-if [[ "${_producer_calls:-0}" -eq 1 && "${_producer_in_regen:-0}" -eq 1 ]]; then
-    ok "订阅生成器仅由 regen_subscription 调用（唯一生产者）"
+# 订阅只有一个生产者：render_py --web 只能出现在 render_subs_from_env 里。
+_producer_calls=$(grep -cE '^[[:space:]]+render_py .*--web' "$TARGET" || true)
+_producer_in_rsfe=$(awk '/^render_subs_from_env\(\)/,/^}/' "$TARGET" | grep -cE 'render_py .*--web' || true)
+if [[ "${_producer_calls:-0}" -eq 1 && "${_producer_in_rsfe:-0}" -eq 1 ]]; then
+    ok "订阅渲染仅由 render_subs_from_env 发起（唯一生产者）"
 else
-    bad "订阅生成器存在多处调用" "共 ${_producer_calls} 处，其中在 regen_subscription 内 ${_producer_in_regen} 处"
+    bad "订阅生成器存在多处调用" "共 ${_producer_calls} 处，其中在 render_subs_from_env 内 ${_producer_in_rsfe} 处"
 fi
-# 会改变节点参数、必须重生成订阅的触发点：
-_regen_calls=$(grep -cE '^\s+regen_subscription' "$TARGET" || true)
-# 1 = 重载后；3 = token 轮换 / 节点前缀 / 直连后缀；2 = show_links + show_clash_snippet
-# 安装不单独调用：它走 render_set + render_and_reload，由重载触发
-if [[ "${_regen_calls:-0}" -eq 6 ]]; then
-    ok "regen_subscription 覆盖 6 个触发点"
+# 会改变节点参数、必须重生成订阅的触发点：重载后 1 + token/前缀/直连 3 + show_links/snippet 2
+_rsfe_calls=$(grep -cE '^[[:space:]]+(if ! )?render_subs_from_env' "$TARGET" || true)
+if [[ "${_rsfe_calls:-0}" -eq 6 ]]; then
+    ok "render_subs_from_env 覆盖 6 个触发点"
 else
-    bad "regen_subscription 调用点数量异常" "共 ${_regen_calls} 处，应为 6"
+    bad "render_subs_from_env 调用点数量异常" "共 ${_rsfe_calls:-0} 处，应为 6"
 fi
 
 # ---------- 10. 全量回归：危险命令审计 ----------
@@ -884,10 +1026,10 @@ flip_site() { return 0; }
 
 # 16.1 安装不再自己写配置
 _inst=$(awk '/^install_node\(\) \{/,/^\}/' "$TARGET")
-if grep -q 'write_singbox_config' <<<"$_inst"; then
+if grep -qE '^[[:space:]]+render_py |write_singbox_config' <<<"$_inst"; then
     bad "16.1 install_node 仍在直接写配置"
 else
-    ok "16.1 install_node 不再直接调 write_singbox_config"
+    ok "16.1 install_node 不直接调 render_py（统一走 render_and_reload）"
 fi
 # 16.2 安装的集合来自 ask_proto_set（安装期唯一入口）
 _inst_body=$(awk '/^install_node\(\) \{/,/^\}/' "$TARGET")
@@ -966,8 +1108,8 @@ fi
 # 16.6 PROTO_SET 落库并规范成注册表顺序
 ( ENV_FILE="$SB16/env2.conf"
   NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=site.example.com
-  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
-  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok16
+  VL_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASS=pw; SUB_PORT=8444; SUB_TOKEN=tok16
   HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   PROTO_SET="hy2 reality"; write_env_config 2>/dev/null
 )
@@ -978,8 +1120,8 @@ grep -qx 'PROTO_SET="reality hy2"' "$SB16/env2.conf" 2>/dev/null \
 # 16.7 非法集合（含未知协议名）拒绝写 env，不留半套配置
 ( ENV_FILE="$SB16/env3.conf"
   NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=site.example.com
-  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
-  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok16
+  VL_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASS=pw; SUB_PORT=8444; SUB_TOKEN=tok16
   HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   PROTO_SET="reality vless"; write_env_config 2>/dev/null
 )
@@ -1038,8 +1180,8 @@ _ports=$(python3 -c "import json;print(sorted(i['listen_port'] for i in json.loa
 # 17.4 订阅里出现 -SG 节点（由生成器直接产出，不再后处理）
 EXIT1_TYPE="hy2"; EXIT1_SERVER="isif.example.com"; EXIT1_PORT="8443"; EXIT1_LABEL="SG"
 VL_PORT=443; HY_PORT=8443; VL_SNI="gh.example.com"; SERVER_IP="203.0.113.11"
-USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PUBKEY="PBK17"; VL_SHORTID="ab12cd34"
-HY_PASSWORD="hypass17"; CERT_MODE="domain"; NODE_PREFIX="FN"; token="tok17"
+VL_UUID="11111111-1111-1111-1111-111111111111"; VL_PUBKEY="PBK17"; VL_SHORTID="ab12cd34"
+HY_PASS="hypass17"; CERT_MODE="domain"; NODE_PREFIX="FN"; token="tok17"
 domain_or_ip="fn.example.com"; VL_PORT=443; HY_PORT=8443
 hy_ports_display="8443"; SERVER_IP="203.0.113.11"; VL_SNI="gh.example.com"
 WEB_DIR="$SB17/web"; mkdir -p "$WEB_DIR/tok17"
@@ -1528,11 +1670,11 @@ else
     bad "27.1 运行期仍在改协议集合" "全脚本 ${_ps_all} 处，向导 ${_ps_ask}，落库 ${_ps_write}"
 fi
 
-# 27.2 render_set 不接受参数：集合只能来自 env，调用方无法传一个集合进来
-if awk '/^render_set\(\) \{/,/^}/' "$TARGET" | grep -q '\$1'; then
-    bad "27.2 render_set 仍读位置参数"
+# 27.2 render_config_from_env 不接受参数：集合只能来自 env，调用方无法传一个集合进来
+if awk '/^render_config_from_env\(\) \{/,/^}/' "$TARGET" | grep -q '\$1'; then
+    bad "27.2 render_config_from_env 仍读位置参数"
 else
-    ok "27.2 render_set 无参（集合只从 env 派生）"
+    ok "27.2 render_config_from_env 无参（集合只从 env 派生）"
 fi
 
 # 27.4 翻转端口是常量，翻转状态不落库（没有 SITE_FILE / FLIP_HOST）
@@ -1652,26 +1794,26 @@ _tags30=$(cat "$SB30/tags" 2>/dev/null || true)
     && ok "30.3 未 sync 时也按 EXIT_HY_* 追加 user 与路由" \
     || bad "30.3 未 sync 时 apply_exit_config 静默返回、中转消失" "$_tags30"
 
-# 30.4 配置渲染按槽循环，不再读单一 EXIT1_TYPE 后直接返回
-_aec=$(awk '/^apply_exit_config\(\) \{/,/^}/' "$TARGET" | sed '/^[[:space:]]*#/d')
-if grep -q 'exit_active_slots' <<<"$_aec" && ! grep -qE 'EXIT1_TYPE:-none.*return 0' <<<"$_aec"; then
-    ok "30.4 apply_exit_config 遍历槽位"
+# 30.4 渲染链路统一：凭据 → config → 重启 → 订阅，不再有单一 EXIT1_TYPE 特判
+_rr30=$(awk '/^_render_and_reload\(\) \{/,/^\}/' "$TARGET" | sed '/^[[:space:]]*#/d')
+if grep -q 'ensure_all_slot_creds' <<<"$_rr30" && grep -q 'render_config_from_env' <<<"$_rr30" \
+   && grep -q 'render_subs_from_env' <<<"$_rr30"; then
+    ok "30.4 render_and_reload 走统一渲染链路（凭据→config→订阅）"
 else
-    bad "30.4 apply_exit_config 仍按单一 EXIT1_TYPE 处理"
+    bad "30.4 render_and_reload 缺少统一渲染步骤"
 fi
 
 # 30.5 订阅 / 面板 / 策略组都按槽遍历
 _em=$(awk '/^def render_subscriptions/,/^def insert_rules/' "$TARGET")
 grep -q 'for n, s in slots' <<<"$_em" && ok "30.5 订阅渲染按槽遍历" || bad "30.5 订阅渲染未按槽遍历"
-_io=$(awk '/^print_io_status\(\) \{/,/^}/' "$TARGET" | sed '/^[[:space:]]*#/d')
+_io=$(awk '/^print_io_status\(\) \{/,/^\}/' "$TARGET" | sed '/^[[:space:]]*#/d')
 grep -q 'exit_active_slots' <<<"$_io" && ok "30.5 面板按槽遍历" || bad "30.5 print_io_status 未按槽遍历"
-_gf=$(awk '/^generate_full_client_config\(\) \{/,/^}/' "$TARGET" | sed '/^[[:space:]]*#/d')
-grep -q 'exit_active_slots' <<<"$_gf" && ok "30.5 策略组按槽遍历" || bad "30.5 策略组未按槽遍历"
+grep -q 'slot_protos(env, s, provs)' <<<"$_em" && ok "30.5 策略组按槽遍历（slot_protos 带过滤后 provs）" \
+    || bad "30.5 策略组未按槽遍历"
 
-# 30.6 render_and_reload 直接以大写状态追加中转（不再有 sync_env_locals 搬运）
-_rr=$(awk '/^_render_and_reload\(\) \{/,/^\}/' "$TARGET" | sed '/^[[:space:]]*#/d')
-if grep -q 'apply_exit_config' <<<"$_rr" && ! grep -q 'sync_env_locals' <<<"$_rr"; then
-    ok "30.6 render_and_reload 直接消费大写状态并追加中转"
+# 30.6 render_and_reload 直接消费 env.conf（不再有 sync_env_locals 搬运）
+if ! grep -q 'sync_env_locals' <<<"$_rr30" && grep -q 'render_config_from_env' <<<"$_rr30"; then
+    ok "30.6 render_and_reload 直接以 env.conf 为输入"
 else
     bad "30.6 render_and_reload 仍依赖小写搬运"
 fi
@@ -1771,8 +1913,8 @@ _s1rule=$(sed -n 3p "$SB31/slot1only" 2>/dev/null || true)
 
 ( ENV_FILE="$SB31/env2.conf"
   NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
-  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
-  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok31
+  VL_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASS=pw; SUB_PORT=8444; SUB_TOKEN=tok31
   HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   unset EXIT2_SERVER EXIT2_PORT EXIT2_LABEL "" ""
   write_env_config 2>/dev/null || true
@@ -1787,8 +1929,8 @@ fi
 # 31.4 桥接断言：入口端口有值但落点不完整时拒绝写 env
 ( ENV_FILE="$SB31/env3.conf"
   NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
-  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
-  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok31
+  VL_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASS=pw; SUB_PORT=8444; SUB_TOKEN=tok31
   EXIT2_SERVER="h2.example.com"; EXIT2_PORT=""; EXIT2_PASS=""
   HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   write_env_config 2>/dev/null || true
@@ -1803,8 +1945,8 @@ fi
 (
   ENV_FILE="$SB31/env4.conf"
   NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
-  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
-  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok31
+  VL_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASS=pw; SUB_PORT=8444; SUB_TOKEN=tok31
   EXIT3_SERVER="tw1.example.com"; EXIT3_PORT=8443; EXIT3_PASS="p3"; EXIT3_SNI="tw1.example.com"
   EXIT3_LABEL="TW1"
   write_env_config 2>/dev/null || true
@@ -1843,8 +1985,8 @@ fi
   mk31cfg "$CONF_FILE"
   render_set "reality hy2"; apply_exit_config
   NODE_PREFIX="SB"; SERVER_IP="203.0.113.11"; VL_PORT=443; HY_PORT=8443
-  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_SNI="gh.example.com"
-  VL_PUBKEY="PBK"; VL_SHORTID="ab12cd34"; HY_PASSWORD="hp"; CERT_MODE="domain"
+  VL_UUID="11111111-1111-1111-1111-111111111111"; VL_SNI="gh.example.com"
+  VL_PUBKEY="PBK"; VL_SHORTID="ab12cd34"; HY_PASS="hp"; CERT_MODE="domain"
   WEB_DIR="$SB31/web"; mkdir -p "$WEB_DIR/tok31"
   generate_full_client_config "sb.example.com" tok31 SB 203.0.113.11 443 \
     "11111111-1111-1111-1111-111111111111" gh.example.com PBK ab12cd34 8443 8443 hp
@@ -1861,8 +2003,8 @@ fi
   EXIT2_LABEL="SL"
   mk31cfg "$CONF_FILE"; render_set "reality hy2"; apply_exit_config
   NODE_PREFIX="SB"; SERVER_IP="203.0.113.11"; VL_PORT=443; HY_PORT=8443
-  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_SNI="gh.example.com"
-  VL_PUBKEY="PBK"; VL_SHORTID="ab12cd34"; HY_PASSWORD="hp"; CERT_MODE="domain"
+  VL_UUID="11111111-1111-1111-1111-111111111111"; VL_SNI="gh.example.com"
+  VL_PUBKEY="PBK"; VL_SHORTID="ab12cd34"; HY_PASS="hp"; CERT_MODE="domain"
   WEB_DIR="$SB31/webB"; mkdir -p "$WEB_DIR/tok31b"
   generate_full_client_config "sb.example.com" tok31b SB 203.0.113.11 443 \
     "11111111-1111-1111-1111-111111111111" gh.example.com PBK ab12cd34 8443 8443 hp
@@ -1903,8 +2045,8 @@ fi
   mk31cfg "$CONF_FILE"
   render_set "reality hy2"; apply_exit_config
   NODE_PREFIX="SB"; SERVER_IP="203.0.113.11"; VL_PORT=443; HY_PORT=8443
-  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_SNI="gh.example.com"
-  VL_PUBKEY="PBK"; VL_SHORTID="ab12cd34"; HY_PASSWORD="hp"; CERT_MODE="domain"
+  VL_UUID="11111111-1111-1111-1111-111111111111"; VL_SNI="gh.example.com"
+  VL_PUBKEY="PBK"; VL_SHORTID="ab12cd34"; HY_PASS="hp"; CERT_MODE="domain"
   WEB_DIR="$SB31/web2"; mkdir -p "$WEB_DIR/tok32"
   generate_full_client_config "sb.example.com" tok32 SB 203.0.113.11 443 \
     "11111111-1111-1111-1111-111111111111" gh.example.com PBK ab12cd34 8443 8443 hp
@@ -2151,27 +2293,25 @@ rm -rf "$_h34"
 # ---------- 35. 「只能靠记性」的机械不变式 ----------
 group "35. 机械不变式（调用点/顺序/退出保护）"
 
-# 35.1 配置只有一个写入口：write_singbox_config 必须且只能出现在 render_set 里
+# 35.1 配置只有一个写入口：render_py --config 必须且只能出现在 render_config_from_env 里
 _wsw=$(awk '/^[A-Za-z_][A-Za-z0-9_]*\(\) *\{/ { fn=$1; sub(/\(\)/,"",fn) }
-            /^[[:space:]]+write_singbox_config / { print fn }' "$TARGET")
-if [[ "$_wsw" == "render_set" ]]; then
-    ok "35.1 write_singbox_config 只在 render_set 内调用（唯一写入口）"
+            /^[[:space:]]+render_py .*--config/ { print fn }' "$TARGET")
+if [[ "$_wsw" == "render_config_from_env" ]]; then
+    ok "35.1 render_py --config 只在 render_config_from_env 内调用（唯一写入口）"
 else
-    bad "35.1 配置写入绕过 render_set" "调用点所在函数: ${_wsw:-无}"
+    bad "35.1 配置写入绕过 render_config_from_env" "调用点所在函数: ${_wsw:-无}"
 fi
 
-# 35.2 render_set 不能单独用：调用它的函数必须接着 apply_exit_config 或 render_and_reload
-_rs_bad=$(awk '
+# 35.2 render_config_from_env 只能由 _render_and_reload 调用
+_rcfe_bad=$(awk '
     /^[A-Za-z_][A-Za-z0-9_]*\(\) *\{/ { fn=$1; sub(/\(\)/,"",fn); next }
     /^}/ { fn=""; next }
-    fn != "" && /^[[:space:]]+render_set / { call[fn]=1 }
-    fn != "" && /apply_exit_config|render_and_reload/ { guard[fn]=1 }
-    END { bad=""; for (f in call) if (!(f in guard)) bad=bad" "f; print bad }
-' "$TARGET")
-if [[ -z "$_rs_bad" ]]; then
-    ok "35.2 render_set 的调用方都补了中转追加/重载（单独用会抹掉 exit-*-in）"
+    fn != "" && /^[[:space:]]+render_config_from_env/ { print fn }
+' "$TARGET" | grep -v '^_render_and_reload$' || true)
+if [[ -z "$_rcfe_bad" ]]; then
+    ok "35.2 render_config_from_env 只由 _render_and_reload 调用"
 else
-    bad "35.2 render_set 被单独调用" "缺 apply_exit_config/render_and_reload:${_rs_bad}"
+    bad "35.2 render_config_from_env 被绕过重载链路调用" "$_rcfe_bad"
 fi
 
 # 35.3 写 env 必须清缓存，且只有 write_env_config 一处写 env
@@ -2276,7 +2416,7 @@ SB38=$(mktemp -d)
 (
   CERT_MODE="domain"
   NODE_PREFIX="SB"; SERVER_IP="203.0.113.11"; VL_PORT=443; HY_PORT=8443
-  VL_SNI="gh.example.com"; VL_PUBKEY="PBK"; VL_SHORTID="ab12cd34"; HY_PASSWORD="hp"
+  VL_SNI="gh.example.com"; VL_PUBKEY="PBK"; VL_SHORTID="ab12cd34"; HY_PASS="hp"
   WEB_DIR="$SB38/web"; mkdir -p "$WEB_DIR/tok38"
   generate_full_client_config "sb.example.com" tok38 SB 203.0.113.11 443 \
     "11111111-1111-1111-1111-111111111111" gh.example.com PBK ab12cd34 8443 hp
@@ -2289,7 +2429,7 @@ fi
 (
   CERT_MODE="selfsigned"
   NODE_PREFIX="SB"; SERVER_IP="203.0.113.11"; VL_PORT=443; HY_PORT=8443
-  VL_SNI="gh.example.com"; VL_PUBKEY="PBK"; VL_SHORTID="ab12cd34"; HY_PASSWORD="hp"
+  VL_SNI="gh.example.com"; VL_PUBKEY="PBK"; VL_SHORTID="ab12cd34"; HY_PASS="hp"
   WEB_DIR="$SB38/web2"; mkdir -p "$WEB_DIR/tok38"
   generate_full_client_config "203.0.113.11" tok38 SB 203.0.113.11 443 \
     "11111111-1111-1111-1111-111111111111" gh.example.com PBK ab12cd34 8443 hp
@@ -2470,8 +2610,8 @@ ask(){ printf -v "$2" '%s' "${_41_ans:-y}"; }
 build_camo_site "new.example.com" eso "" >"$_sb41/out" 2>&1
 if [[ "$VL_SNI" == "new.example.com" ]]; then ok "41.1 确认后 VL_SNI 切到新域名"; else bad "41.1 VL_SNI 未切换" "VL_SNI=$VL_SNI"; fi
 if grep -qxF 'VL_SNI="new.example.com"' "$_sb41/env.conf" 2>/dev/null \
-   && grep -qx RENDER "$_sb41/marks" 2>/dev/null && grep -qx RELOAD "$_sb41/marks" 2>/dev/null; then
-    ok "41.2 真实 write_env_config 写入新 SNI，再 render → reload"
+   && grep -qx RELOAD "$_sb41/marks" 2>/dev/null && ! grep -qx RENDER "$_sb41/marks" 2>/dev/null; then
+    ok "41.2 真实 write_env_config 写入新 SNI，再走单次 render_and_reload"
 else
     bad "41.2 切换步骤缺失" "env=$(grep -c . "$_sb41/env.conf" 2>/dev/null) marks=$(tr '\n' ' ' < "$_sb41/marks" 2>/dev/null) out=$(tail -2 "$_sb41/out" | tr '\n' ' ')"
 fi
@@ -2817,8 +2957,8 @@ rm -f "$_env46"
   for _v in $(compgen -v 'EXIT' | grep -E '^EXIT[0-9]'); do unset "$_v"; done
   mk46env "$ENV_FILE"; hydrate46
   NODE_PREFIX="SB"; SERVER_IP="203.0.113.11"; VL_PORT=443; HY_PORT=8443
-  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_SNI="gh.example.com"
-  VL_PUBKEY="PBK"; VL_SHORTID="ab12cd34"; HY_PASSWORD="hp"; CERT_MODE="domain"
+  VL_UUID="11111111-1111-1111-1111-111111111111"; VL_SNI="gh.example.com"
+  VL_PUBKEY="PBK"; VL_SHORTID="ab12cd34"; HY_PASS="hp"; CERT_MODE="domain"
   WEB_DIR="$SB46/web"; mkdir -p "$WEB_DIR/tok46"
   generate_full_client_config "sb.example.com" tok46 SB 203.0.113.11 443 \
     "11111111-1111-1111-1111-111111111111" gh.example.com PBK ab12cd34 8443 8443 hp
@@ -2842,15 +2982,18 @@ else
 fi
 
 # 46.8 节点 server 必须等于安装期常量 CONNECT_HOST（不做域名优先/解析）
-_h8=$( ( source "$TARGET" >/dev/null 2>&1; set +e
-        SERVER_IP="198.51.100.9"; CONNECT_HOST="203.0.113.77"; TARGET_HOST="node.example.test"
-        apply_env_defaults; echo "$CONNECT_HOST" ) 2>/dev/null )
-_h8b=$(awk '/^regen_subscription\(\) \{/,/^\}/' "$TARGET" | grep -c 'CONNECT_HOST:-\${SERVER_IP:-}' || true)
-if [[ "$_h8" == "203.0.113.77" && "$_h8b" -ge 1 ]]; then
+_h8d=$(mktemp -d)
+printf '{"inbounds":[{"type":"vless","tag":"vless-reality-in"},{"type":"hysteria2","tag":"hy2-in"}]}\n' > "$_h8d/cfg.json"
+printf 'CONNECT_HOST="203.0.113.77"\nSERVER_IP="198.51.100.9"\nTARGET_HOST="node.example.test"\nNODE_PREFIX="SB"\nPROTO_SET="reality hy2"\nVL_PORT="443"\nVL_SNI="gh.example.com"\nVL_UUID="11111111-1111-1111-1111-111111111111"\nVL_PRIVKEY="K"\nVL_PUBKEY="P"\nVL_SHORTID="ab"\nHY_PORT="8443"\nHY_PASS="***"\nCERT_MODE="selfsigned"\nSUB_TOKEN="tok46h"\n' > "$_h8d/env.conf"
+( ENV_FILE="$_h8d/env.conf"; CONF_FILE="$_h8d/cfg.json"; WEB_DIR="$_h8d/web"; TEMPLATE_FILE="$PWD/tests/golden/template.yaml"; CERT_DIR="/etc/sing-box/cert"
+  ENV_LOADED=""; load_env; render_subs_from_env ) >/dev/null 2>&1
+_h8=$(grep -m1 '^    server:' "$_h8d/web/tok46h/provider.yaml" 2>/dev/null | awk '{print $2}')
+if [[ "$_h8" == "203.0.113.77" ]]; then
     ok "46.8 server 取自 CONNECT_HOST（不理会 TARGET_HOST）"
 else
-    bad "46.8 server 没有取自 CONNECT_HOST" "$_h8 / $_h8b"
+    bad "46.8 server 没有取自 CONNECT_HOST" "$_h8"
 fi
+rm -rf "$_h8d"
 
 # 46.9 skip-cert-verify 由安装期常量 CERT_MODE 派生
 _h9d=$( ( source "$TARGET" >/dev/null 2>&1
@@ -2926,38 +3069,43 @@ _fc46=$( ( source "$TARGET" >/dev/null 2>&1
 [[ "$_fc46" == "closed" ]] && ok "46.11 env 不可写时凭据生成 fail-closed" \
     || bad "46.11 env 不可写却继续生成凭据（会与配置各生成一套）" "$_fc46"
 
-# 46.12 同进程链路：apply_exit_config 之后再取凭据，必须与 config.json 里的值一致
-# （子 shell 丢内存 → 订阅渲染再生成一套，这个用例专抓那种形状）
-_e46c=$(mktemp); mk46env "$_e46c"
-printf 'VL_UUID="11111111-1111-1111-1111-111111111111"\nVL_PORT="443"\nHY_PORT="8443"\nVL_SNI="gh.example.com"\nPROTO_SET="reality hy2"\n' >> "$_e46c"
-_c46c="$SB46/cfg46c.json"
-mk46cfg "$_c46c"
-cat > "$SB46/t4612.sh" <<'EOS'
-source "$1"; ENV_FILE="$2"; CONF_FILE="$3"; CONF_DIR="$4"
-unset EXIT1_VL_UUID EXIT1_HY_PW
-for _n in $(seq 1 5); do for _f in TYPE METHOD SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do
-  _k="EXIT${_n}_${_f}"; [ -n "${!_k:-}" ] && continue
-  printf -v "$_k" '%s' "$(env_get_kv "$_k" 2>/dev/null || true)"
-done; done
-apply_exit_config || { echo "apply-failed"; exit 2; }
-cfg=$(python3 -c "
-import json
-d=json.load(open('$CONF_FILE'))
-print([u for u in d['inbounds'][0]['users'] if u.get('name')=='exit1'][0]['uuid'])
-")
-exit_slot_creds 1 >/dev/null 2>&1 || { echo "creds-failed"; exit 3; }
-echo "cfg=$cfg"
+# 46.12 同进程链路：清空槽凭据后，ensure_all_slot_creds → 渲染 config + 订阅，
+# 三处凭据（config.json / provider.yaml / env.conf）必须完全一致（专抓子 shell 丢内存重生成一套）
+_e46c=$(mktemp); cp "$SCRIPT_DIR/tests/golden/env.conf" "$_e46c"
+python3 - "$_e46c" <<'PY'
+import re, sys
+p = sys.argv[1]
+t = open(p).read()
+t = re.sub(r'^EXIT1_VL_UUID=.*$', 'EXIT1_VL_UUID=""', t, flags=re.M)
+t = re.sub(r'^EXIT1_HY_PW=.*$', 'EXIT1_HY_PW=""', t, flags=re.M)
+open(p, "w").write(t)
+PY
+_sb46c=$(mktemp -d)
+cat > "$_sb46c/t4612.sh" <<'EOS'
+source "$1"; set +e
+ENV_FILE="$2"; CONF_FILE="$3"; WEB_DIR="$4"; TEMPLATE_FILE="$5"; CERT_DIR="$6"
+ENV_LOADED=""; load_env || { echo "load-failed"; exit 2; }
+ensure_all_slot_creds || { echo "creds-failed"; exit 2; }
+render_config_from_env >/dev/null 2>&1 || { echo "config-failed"; exit 2; }
+render_subs_from_env >/dev/null 2>&1 || { echo "subs-failed"; exit 2; }
+exit_slot_creds 1 >/dev/null 2>&1 || { echo "creds2-failed"; exit 3; }
 echo "mem=$SE_UUID"
-echo "disk=$(grep -oP '^EXIT1_VL_UUID=\"\K[^\"]+' "$ENV_FILE")"
 EOS
-_4612=$(bash "$SB46/t4612.sh" "$TARGET" "$_e46c" "$_c46c" "$SB46" 2>/dev/null)
-_c=$(sed -n 's/^cfg=//p' <<<"$_4612"); _m=$(sed -n 's/^mem=//p' <<<"$_4612"); _d=$(sed -n 's/^disk=//p' <<<"$_4612")
-if [[ -n "$_c" && "$_c" == "$_m" && "$_c" == "$_d" ]]; then
-    ok "46.12 同进程 apply 后凭据一致（config = 内存 = env）"
+_4612=$(bash "$_sb46c/t4612.sh" "$TARGET" "$_e46c" "$_sb46c/config.json" "$_sb46c/web" "$SCRIPT_DIR/tests/golden/template.yaml" "/etc/sing-box/cert" 2>/dev/null)
+_c=$(python3 -c "
+import json
+d=json.load(open('$_sb46c/config.json'))
+print([u for u in d['inbounds'][0]['users'] if u.get('name')=='exit1'][0]['uuid'])
+" 2>/dev/null)
+_p=$(awk '/name: "GOLD-TCP-ISIF"/{f=1} f&&/uuid:/{print $2; exit}' "$_sb46c/web/goldtoken/provider.yaml" 2>/dev/null)
+_m=$(sed -n 's/^mem=//p' <<<"$_4612")
+_d=$(grep -oP '^EXIT1_VL_UUID="\K[^"]+' "$_e46c")
+if [[ -n "$_c" && "$_c" == "$_m" && "$_c" == "$_d" && "$_c" == "$_p" ]]; then
+    ok "46.12 同进程渲染后凭据一致（config = provider = 内存 = env）"
 else
-    bad "46.12 同进程链路凭据不一致（config/内存/env 各一套）" "cfg=${_c:-空} mem=${_m:-空} disk=${_d:-空}"
+    bad "46.12 同进程链路凭据不一致（config/provider/内存/env 各一套）" "cfg=${_c:-空} prov=${_p:-空} mem=${_m:-空} disk=${_d:-空} out=${_4612:-空}"
 fi
-rm -f "$_e46c"
+rm -rf "$_sb46c"; rm -f "$_e46c"
 
 rm -rf "$SB46"
 
@@ -3072,21 +3220,31 @@ done
 
 group "50. 渲染层加固（注入 / 转义 / 空端口协议 / 模板）"
 
-# 50.1 overlay_env 对值做 _env_dq 转义：$(...) 不得原样落盘
+# 50.1 write_env_config 对值做 _env_dq 转义：$(...) 不得原样落盘
 G50="$TMPD/g50"; mkdir -p "$G50"
-_ov50=$( ( CONF_FILE="$G50/c.json"; ENV_FILE="$G50/env.conf"; : > "$ENV_FILE"; TMP_CLEANUP=()
-  p=$(overlay_env "HY_PASS=\$(touch $G50/pwned)" "VL_PRIVKEY=a\"b") && cat "$p" ) 2>/dev/null )
-if grep -q 'HY_PASS="\\\$(touch' <<<"$_ov50" && [[ ! -f "$G50/pwned" ]]; then
-    ok "50.1 overlay_env 转义 \$( ) 注入"
+printf '{"outbounds":[{"type":"direct","tag":"direct"}]}\n' > "$G50/c.json"
+( source "$TARGET" >/dev/null 2>&1; set +e
+  ENV_FILE="$G50/env.conf"; CONF_FILE="$G50/c.json"; TMP_CLEANUP=()
+  NODE_PREFIX="SB"; CONNECT_HOST="203.0.113.11"; SERVER_IP="203.0.113.11"
+  VL_PORT="443"; VL_SNI="gh.example.com"; VL_UUID="11111111-1111-1111-1111-111111111111"
+  VL_PRIVKEY="K"; VL_PUBKEY="P"; VL_SHORTID="ab"; HY_PORT="8443"; HY_PASS="\$(touch $G50/pwned)"
+  SUB_PORT="8444"; SUB_TOKEN="tok50"
+  write_env_config >/dev/null 2>&1
+)
+if grep -q 'HY_PASS="\\\$(touch' "$G50/env.conf" && [[ ! -f "$G50/pwned" ]]; then
+    ok "50.1 write_env_config 转义 \$( ) 注入"
 else
-    bad "50.1 overlay_env 未转义，存在 env 注入" "$(head -2 <<<"$_ov50" | tr '\n' '|')"
+    bad "50.1 write_env_config 未转义，存在 env 注入" "$(grep '^HY_PASS' "$G50/env.conf" | head -1)"
 fi
 
-# 50.2 overlay 文件权限 600
-_ovf=$( ( CONF_FILE="$G50/c.json"; ENV_FILE="$G50/env.conf"; TMP_CLEANUP=()
-  overlay_env "HY_PASS=x" ) 2>/dev/null )
-[[ "$(stat -c %a "$_ovf" 2>/dev/null)" == "600" ]] && ok "50.2 overlay 临时文件 0600" \
-    || bad "50.2 overlay 临时文件权限不是 600" "$(stat -c %a "$_ovf" 2>/dev/null)"
+# 50.2 env.conf 权限 600，且写盘走同目录临时文件 + mv
+_perm50=$(stat -c %a "$G50/env.conf" 2>/dev/null)
+_we50=$(awk '/^write_env_config\(\) \{/,/^\}/' "$TARGET")
+if [[ "$_perm50" == "600" ]] && grep -q 'mktemp "${ENV_FILE}.tmp.XXXXXX"' <<<"$_we50" && grep -q 'mv -f "$_env_tmp" "$ENV_FILE"' <<<"$_we50"; then
+    ok "50.2 env.conf 0600 且同目录临时文件 + mv 原子替换"
+else
+    bad "50.2 env.conf 权限或原子写异常" "perm=${_perm50:-无}"
+fi
 
 # 50.3 render.py 反转义 _env_dq（\$ \" 还原成字面量）
 G50E="$G50/esc.env"; : > "$G50E"
@@ -3179,8 +3337,8 @@ grep -q 'OUTBOUND_STRATEGY="prefer_ipv6"' "$G51/env.conf" 2>/dev/null || printf 
 ( ENV_FILE="$G51/env.conf"
   unset OUTBOUND_STRATEGY
   NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
-  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
-  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok51
+  VL_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASS=pw; SUB_PORT=8444; SUB_TOKEN=tok51
   HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   write_env_config 2>/dev/null || true
 )
@@ -3194,8 +3352,8 @@ fi
 ( ENV_FILE="$G51/bad.conf"
   OUTBOUND_STRATEGY="bogus_value"
   NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
-  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
-  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok51
+  VL_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASS=pw; SUB_PORT=8444; SUB_TOKEN=tok51
   HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   write_env_config 2>/dev/null
 )
@@ -3221,8 +3379,8 @@ printf 'OUTBOUND_STRATEGY="prefer_ipv6"\n' >> "$G51B"
 ( ENV_FILE="$G51B"
   OUTBOUND_STRATEGY=""
   NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
-  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
-  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok51
+  VL_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASS=pw; SUB_PORT=8444; SUB_TOKEN=tok51
   HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   write_env_config 2>/dev/null || true
 )
@@ -3247,8 +3405,8 @@ grep -q '^DIRECT_SUFFIXES="derp.example.com pane.example.com"$' "$G52/clear.conf
 ( ENV_FILE="$G52/clear.conf"
   DIRECT_SUFFIXES=""
   NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
-  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
-  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok52
+  VL_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASS=pw; SUB_PORT=8444; SUB_TOKEN=tok52
   HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   write_env_config 2>/dev/null || true
 )
@@ -3267,8 +3425,8 @@ grep -q '^DIRECT_SUFFIXES="derp.example.com"$' "$G52/keep.conf" || printf 'DIREC
 ( ENV_FILE="$G52/keep.conf"
   unset DIRECT_SUFFIXES
   NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
-  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
-  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok52
+  VL_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASS=pw; SUB_PORT=8444; SUB_TOKEN=tok52
   HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   write_env_config 2>/dev/null || true
 )
@@ -3362,7 +3520,7 @@ chmod 600 "$_g53/config.json" "$_g53/web/goldtoken/"* 2>/dev/null
 for _i in 1 2 3 4 5 6; do mkdir -p "$_g53/backup/regen-2020010100000$_i"; done
 
 _save_rr53=$(declare -f render_and_reload)
-render_and_reload() { return 0; }
+render_and_reload() { render_config_from_env && render_subs_from_env; }
 ENV_LOADED=""
 CONF_DIR="$_g53"; CONF_FILE="$_g53/config.json"; WEB_DIR="$_g53/web"
 ENV_FILE="$_g53/env.conf"; TEMPLATE_FILE="$_g53/template.yaml"; CERT_DIR="$_g53/cert"
@@ -3557,19 +3715,22 @@ PY
     || bad "54.4 config.yaml 分组引用了不存在的节点" "$_ok54b"
 rm -rf "$_sb54b"
 
-# 54.5 HY_LISTEN 在内存里直接 render_env 也生效（必须在 state_overlay_args 白名单里）
+# 54.5 HY_LISTEN 进 OPTIONAL_ENV_KEYS 白名单，写 env 后渲染生效
 _sb54c=$(mktemp -d)
 cp "$SCRIPT_DIR/tests/golden/env.conf" "$_sb54c/env.conf"
-( source "$TARGET" >/dev/null 2>&1
+( source "$TARGET" >/dev/null 2>&1; set +e
   ENV_FILE="$_sb54c/env.conf"; CONF_FILE="$_sb54c/config.json"; TEMPLATE_FILE="$PWD/tests/golden/template.yaml"
   CERT_DIR="/etc/sing-box/cert"
-  unset $(compgen -v EXIT) 2>/dev/null || true
-  unset VL_PORT VL_SNI VL_UUID VL_PRIVKEY VL_PUBKEY VL_SHORTID HY_PORT HY_PASS HY_DOMAIN PROTO_SET CERT_MODE CONNECT_HOST NODE_PREFIX SERVER_IP SUB_TOKEN SUB_PORT DIRECT_SUFFIXES RENDER_WEB OUTBOUND_STRATEGY LINK_FP SUB_ENTRIES
+  ENV_LOADED=""; load_env
   HY_LISTEN="::"
-  render_env ) >/dev/null 2>&1
+  write_env_config >/dev/null 2>&1 && render_config_from_env >/dev/null 2>&1
+)
 _ok54c=$(python3 -c "import json;d=json.load(open('$_sb54c/config.json'));print([i for i in d['inbounds'] if i['tag']=='hy2-in'][0]['listen'])" 2>/dev/null)
-[[ "$_ok54c" == "::" ]] && ok "54.5 HY_LISTEN 内存值经 render_env 生效" \
-    || bad "54.5 HY_LISTEN 未进 state_overlay_args，内存值不生效" "$_ok54c"
+if [[ "$_ok54c" == "::" ]] && grep -qx 'HY_LISTEN="::"' "$_sb54c/env.conf"; then
+    ok "54.5 HY_LISTEN 落盘并经 render_config_from_env 生效"
+else
+    bad "54.5 HY_LISTEN 未落盘或不生效" "$_ok54c / $(grep '^HY_LISTEN' "$_sb54c/env.conf")"
+fi
 rm -rf "$_sb54c"
 
 group "55. 多入口节点（SUB_ENTRIES）"
@@ -3715,8 +3876,8 @@ printf 'SUB_ENTRIES="%s"\n' "$_ENT55" >> "$G55W"
 ( ENV_FILE="$G55W"
   unset SUB_ENTRIES
   NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
-  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
-  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok55
+  VL_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASS=pw; SUB_PORT=8444; SUB_TOKEN=tok55
   HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   write_env_config 2>/dev/null || true
 )
@@ -3728,8 +3889,8 @@ fi
 ( ENV_FILE="$G55W"
   SUB_ENTRIES=""
   NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
-  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
-  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok55
+  VL_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASS=pw; SUB_PORT=8444; SUB_TOKEN=tok55
   HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   write_env_config 2>/dev/null || true
 )
@@ -3743,8 +3904,8 @@ fi
 ( ENV_FILE="$G55/bad.conf"
   SUB_ENTRIES="BAD"
   NODE_PREFIX=SB; SERVER_IP=203.0.113.11; VL_PORT=443; VL_SNI=gh.example.com
-  USER_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
-  HY_PORT=8443; HY_PASSWORD=pw; SUB_PORT=8444; SUB_TOKEN=tok55
+  VL_UUID="11111111-1111-1111-1111-111111111111"; VL_PRIVKEY=K; VL_PUBKEY=P; VL_SHORTID=ab
+  HY_PORT=8443; HY_PASS=pw; SUB_PORT=8444; SUB_TOKEN=tok55
   HY_DOMAIN=""; TARGET_HOST=203.0.113.11
   write_env_config 2>/dev/null
 )
@@ -3821,6 +3982,123 @@ fi
 grep -q '^resultfile=no$' <<<"$_r56" && ok "56.5c 不再写 /tmp/exitprobe.result" \
     || bad "56.5c 仍写 /tmp/exitprobe.result"
 rm -rf "$G56"
+
+group "57. 单次渲染链路与事务回滚（失败注入）"
+
+SB57=$(mktemp -d); export SB57
+cat > "$SB57/sing-box" <<'EOF57'
+#!/bin/sh
+case "$1" in
+  check) exit "${FAKE_SB_CHECK:-0}" ;;
+  *) exit 0 ;;
+esac
+EOF57
+chmod +x "$SB57/sing-box"
+# 把脚本里的内核绝对路径换到沙箱桩，其余逻辑保持真实
+sed "s#/usr/local/bin/sing-box#$SB57/sing-box#g" "$TARGET" > "$SB57/sb.sh"
+cp "$SCRIPT_DIR/tests/golden/env.conf" "$SB57/base.env"
+cp "$SCRIPT_DIR/tests/golden/config.json" "$SB57/base.config"
+
+_s57_setup='
+  source "$1" >/dev/null 2>&1; set +e
+  ENV_FILE="$2"; CONF_FILE="$3"; CONF_DIR="$4"; WEB_DIR="$5"
+  TEMPLATE_FILE="$6"; CERT_DIR="/etc/sing-box/cert"; SIMBO_LOCK="$7"
+  cp "$8" "$ENV_FILE"; cp "$9" "$CONF_FILE"
+  ENV_LOADED=""; load_env
+  NODE_PREFIX="NEW"; VL_PORT="1443"
+  setup_caddy_subscription() { return 0; }
+  verify_caddy_listening() { return 0; }
+'
+
+# 57.1 sing-box check 失败（提交点之前）：env.conf 与 config.json 字节级还原，无备份残留
+_r571=$( bash -c "$_s57_setup"'
+  export FAKE_SB_CHECK=1
+  systemctl() { case "$1" in is-active) return 0;; restart|start) echo "$1" >> "$SB57/sys1"; return 0;; esac; return 0; }
+  r=0; apply_exit_reload >/dev/null 2>&1 || r=$?
+  echo "rc=$r env_same=$(cmp -s "$SB57/base.env" "$ENV_FILE" && echo yes || echo no) conf_same=$(cmp -s "$SB57/base.config" "$CONF_FILE" && echo yes || echo no) bak=$(find "$SB57" -maxdepth 1 -name ".*.bak.*" | wc -l)"
+' _ "$SB57/sb.sh" "$SB57/e1.env" "$SB57/c1.json" "$SB57" "$SB57/web1" "$SCRIPT_DIR/tests/golden/template.yaml" "$SB57/lock1" "$SB57/base.env" "$SB57/base.config" 2>/dev/null )
+if grep -q '^rc=1 env_same=yes conf_same=yes bak=0$' <<<"$_r571"; then
+    ok "57.1 sing-box check 失败：env 与 config 字节级还原、备份清理"
+else
+    bad "57.1 check 失败回滚不完整" "$_r571"
+fi
+
+# 57.2 systemctl restart 首次失败（原本 active）：还原文件 + 用旧配置补一次 restart
+_r572=$( bash -c "$_s57_setup"'
+  export FAKE_SB_CHECK=0
+  SYS_ACTIVE=1; SYS_FAIL_FIRST=1
+  systemctl() {
+    case "$1" in
+      is-active) [[ "${SYS_ACTIVE:-0}" == 1 ]]; return $?;;
+      restart) echo restart >> "$SB57/sys2"; n=$(grep -c "^restart$" "$SB57/sys2"); [[ "$n" -eq 1 && "${SYS_FAIL_FIRST:-0}" == 1 ]] && return 1; return 0;;
+      start) echo start >> "$SB57/sys2"; return 0;;
+    esac
+    return 0
+  }
+  r=0; apply_exit_reload >/dev/null 2>&1 || r=$?
+  echo "rc=$r env_same=$(cmp -s "$SB57/base.env" "$ENV_FILE" && echo yes || echo no) conf_same=$(cmp -s "$SB57/base.config" "$CONF_FILE" && echo yes || echo no) restarts=$(grep -c "^restart$" "$SB57/sys2") bak=$(find "$SB57" -maxdepth 1 -name ".*.bak.*" | wc -l)"
+' _ "$SB57/sb.sh" "$SB57/e2.env" "$SB57/c2.json" "$SB57" "$SB57/web2" "$SCRIPT_DIR/tests/golden/template.yaml" "$SB57/lock2" "$SB57/base.env" "$SB57/base.config" 2>/dev/null )
+if grep -q '^rc=1 env_same=yes conf_same=yes restarts=2 bak=0$' <<<"$_r572"; then
+    ok "57.2 restart 失败：还原文件并用旧配置补一次 restart（原本 active）"
+else
+    bad "57.2 restart 失败回滚/补重启异常" "$_r572"
+fi
+
+# 57.2b 原本未运行（inactive）：start 失败后只还原文件，不补 restart
+_r572b=$( bash -c "$_s57_setup"'
+  export FAKE_SB_CHECK=0
+  SYS_ACTIVE=0; SYS_FAIL_FIRST=1
+  systemctl() {
+    case "$1" in
+      is-active) [[ "${SYS_ACTIVE:-0}" == 1 ]]; return $?;;
+      restart) echo restart >> "$SB57/sys2b"; return 0;;
+      start) echo start >> "$SB57/sys2b"; n=$(grep -c "^start$" "$SB57/sys2b"); [[ "$n" -eq 1 && "${SYS_FAIL_FIRST:-0}" == 1 ]] && return 1; return 0;;
+    esac
+    return 0
+  }
+  r=0; apply_exit_reload >/dev/null 2>&1 || r=$?
+  echo "rc=$r env_same=$(cmp -s "$SB57/base.env" "$ENV_FILE" && echo yes || echo no) conf_same=$(cmp -s "$SB57/base.config" "$CONF_FILE" && echo yes || echo no) starts=$(grep -c "^start$" "$SB57/sys2b") restarts=$(grep -c "^restart$" "$SB57/sys2b")"
+' _ "$SB57/sb.sh" "$SB57/e2b.env" "$SB57/c2b.json" "$SB57" "$SB57/web2b" "$SCRIPT_DIR/tests/golden/template.yaml" "$SB57/lock2b" "$SB57/base.env" "$SB57/base.config" 2>/dev/null )
+if grep -q '^rc=1 env_same=yes conf_same=yes starts=1 restarts=0$' <<<"$_r572b"; then
+    ok "57.2b 原本 inactive：start 失败只还原文件，不补 restart"
+else
+    bad "57.2b inactive 回滚不应重启" "$_r572b"
+fi
+
+# 57.3 提交点之后 render_subs_from_env 失败：不回滚已生效的 env/config，备份被清理
+_r573=$( bash -c "$_s57_setup"'
+  export FAKE_SB_CHECK=0
+  SYS_ACTIVE=1
+  systemctl() { case "$1" in is-active) return 0;; restart|start) return 0;; esac; return 0; }
+  render_subs_from_env() { return 1; }
+  r=0; apply_exit_reload >/dev/null 2>&1 || r=$?
+  echo "rc=$r env_new=$(grep -c "^NODE_PREFIX=\"NEW\"$" "$ENV_FILE") conf_changed=$(cmp -s "$SB57/base.config" "$CONF_FILE" && echo no || echo yes) bak=$(find "$SB57" -maxdepth 1 -name ".*.bak.*" | wc -l)"
+' _ "$SB57/sb.sh" "$SB57/e3.env" "$SB57/c3.json" "$SB57" "$SB57/web3" "$SCRIPT_DIR/tests/golden/template.yaml" "$SB57/lock3" "$SB57/base.env" "$SB57/base.config" 2>/dev/null )
+if grep -q '^rc=1 env_new=1 conf_changed=yes bak=0$' <<<"$_r573"; then
+    ok "57.3 提交点后失败不回滚（env/config 保持新值），备份已清理"
+else
+    bad "57.3 提交点后失败被错误回滚或备份残留" "$_r573"
+fi
+
+# 57.4 --active-inbounds "" 与 $CONF_FILE 缺失：订阅产出 0 个节点（含槽位），策略组只剩 DIRECT
+_r574=$( bash -c '
+  source "$1" >/dev/null 2>&1; set +e
+  ENV_FILE="$2"; CONF_FILE="$3"; WEB_DIR="$4"; TEMPLATE_FILE="$5"; CERT_DIR="/etc/sing-box/cert"
+  cp "$6" "$ENV_FILE"; rm -f "$CONF_FILE"
+  ENV_LOADED=""; load_env
+  render_subs_from_env >/dev/null 2>&1
+  echo "missing_nodes=$(grep -c "  - name:" "$WEB_DIR/goldtoken/provider.yaml") missing_links=$(grep -c "://" "$WEB_DIR/goldtoken/links.txt") missing_gold=$(grep -c "GOLD-" "$WEB_DIR/goldtoken/config.yaml")"
+  printf "{\"inbounds\":[{\"tag\":\"vless-reality-in\"},{\"tag\":\"hy2-in\"}]}\\n" > "$CONF_FILE"
+  render_py --env "$ENV_FILE" --web "$WEB_DIR/empty" --template "$TEMPLATE_FILE" --cert-dir "/etc/sing-box/cert" --active-inbounds "" >/dev/null 2>&1
+  echo "empty_nodes=$(grep -c "  - name:" "$WEB_DIR/empty/goldtoken/provider.yaml") empty_links=$(grep -c "://" "$WEB_DIR/empty/goldtoken/links.txt") empty_gold=$(grep -c "GOLD-" "$WEB_DIR/empty/goldtoken/config.yaml")"
+' _ "$SB57/sb.sh" "$SB57/e4.env" "$SB57/c4.json" "$SB57/web4" "$SCRIPT_DIR/tests/golden/template.yaml" "$SB57/base.env" 2>/dev/null )
+if grep -q '^missing_nodes=0 missing_links=0 missing_gold=0$' <<<"$_r574" \
+   && grep -q '^empty_nodes=0 empty_links=0 empty_gold=0$' <<<"$_r574"; then
+    ok "57.4 --active-inbounds \"\" / 缺 config.json：0 节点（含槽位），策略组仅 DIRECT"
+else
+    bad "57.4 active-inbounds 空集仍产出节点" "$(tr '\n' ' ' <<<"$_r574")"
+fi
+rm -rf "$SB57"
 
 # ---------- 汇总 ----------
 printf '\n\033[1m================ 测试汇总 ================\033[0m\n'

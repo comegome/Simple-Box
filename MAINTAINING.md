@@ -261,6 +261,15 @@ grep -q "^${BBR_MARK}" "$BBR_CONF" || return 0   # 不是自己的，不动
 - **探活只在菜单里做一次**（`curl -6 … api6.ipify.org`），渲染路径保持确定性、无网络依赖（§四、§十）。探活失败只是黄字提示 + `confirm_yes` 二次确认，不拦。
 - 存量节点：env 里没有该键 = 默认行为，换脚本不需要改 env；第一次在菜单里保存时补上。
 
+## 十九、多入口节点（SUB_ENTRIES）是显式的 env 字段
+
+同一台落地有多个入口（realm 转发机 + 代理机都转回本机）时，用 `SUB_ENTRIES`（env.conf，可选）显式列出全部入口：空格分隔的 `LABEL=host[:port]`。**空值 = 单入口（`CONNECT_HOST` + 协议端口），产物与历史逐字节一致**（回归 55.1 + 49.1 守这条）。
+
+- **语义是「替换 base 节点」**：非空时不再输出那条 `<NODE_PREFIX>-<PROTO_LABEL>`，而是每个条目 × 每个协议出一条 `<NODE_PREFIX>-<PROTO_LABEL>-<LABEL>`；条目给了端口就用它（realm 转发的高位端口），否则用该协议端口。**槽位（链式出口）节点不受影响**，仍连 `CONNECT_HOST`，所以 `config.yaml` 的 DIRECT 规则始终保留 `CONNECT_HOST`，再追加每个入口 host。
+- **校验写两层**：`validate_sub_entries`（bash，`write_env_config` 写库前拒绝）与 `parse_entries`（渲染器，`SystemExit`）。口径一致：host 只接受域名或 IPv4（IPv6 未支持，别半支持）；label `[A-Za-z0-9][A-Za-z0-9._-]*` 且不可重复；端口 1–65535。非法值在渲染器里会抛异常而不是产出半截订阅。
+- **重写 env.conf 必须保留**：与 `DIRECT_SUFFIXES` / `OUTBOUND_STRATEGY` / `LINK_FP` 同一条「从旧文件捞回」路径，`+x` 判未定义（55.7 守）。
+- **不要再用「手工往 token 目录补节点」的做法**：那套在 `regen` 后必丢（rsisp 的 4837 / FlawlessNode 两条曾靠手补维护）。有多个入口就写 `SUB_ENTRIES`，重渲染一次三件套全由 env 派生。
+
 ## 验证清单
 
 改完跑仓库里的套件，这是唯一一套（旧的 `/tmp/r22.sh`、`r23b.sh`、`final_verify.sh` 已废弃并删除）：

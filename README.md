@@ -430,7 +430,24 @@ DIRECT_SUFFIXES="example.com"          # 多个后缀用空格分隔
 
 生成的 `config.yaml` 会在 `rules:` 段最前面插入对应的 `DOMAIN-SUFFIX,<后缀>,DIRECT`。留空（默认）则不插入任何规则。
 
-模板与脚本本身不含任何私有域名，分享给别人时无需删改。
+模板与脚本本身不含任何私有域名，分享时无需删改。
+</details>
+
+<details>
+<summary>🚪 可选：多入口节点（同一台落地，多个入口地址）（点击展开）</summary>
+
+一台机器有多个入口（例如两台 realm 转发机加一台代理机都转回本机）时，用 `SUB_ENTRIES` 显式列出全部入口，订阅会给每个入口各出一条节点，而不是只发一条 base 节点：
+
+```bash
+SUB_ENTRIES="CN2-US=rscn2.example.net 4837-US=rs4837.example.net FlawlessNode-US=fn.example.net:38145"
+```
+
+- 条目格式 `LABEL=host[:port]`，空格分隔；不写端口就用该协议的监听端口（Reality 443 / Hy2 8443）。
+- 节点名为 `<NODE_PREFIX>-<TCP|UDP>-<LABEL>`（上例即 `GOLD-TCP-CN2-US`）；`config.yaml` 会把每个入口地址都加进 `DIRECT` 规则。
+- host 只支持域名或 IPv4；label 只能用 `[A-Za-z0-9._-]`，不可重复。
+- 槽位（链式出口）节点不受影响，仍连 `CONNECT_HOST`。
+- 留空（默认）= 原来的单入口行为，产物逐字节不变。
+- 改完执行 `simbo regen`（或菜单 5 → 仅重渲染），客户端重拉订阅。
 </details>
 
 ---

@@ -1337,6 +1337,34 @@ proto_set_canon() {
     printf '%s' "${s% }"
 }
 
+# SUB_ENTRIES（多入口节点）：空格分隔的 LABEL=host[:port]。
+# 空 = 单入口（CONNECT_HOST），非空 = 每个条目 × 每个协议出一条 base 节点。
+# host 只接受域名或 IPv4；label 只接受 [A-Za-z0-9._-]；重复 label 拒绝。
+validate_sub_entries() {
+    local raw="${1:-}" tok label addr host port
+    local -a toks=()
+    local seen=" "
+    read -r -a toks <<< "$raw"
+    for tok in "${toks[@]}"; do
+        [[ "$tok" == *=* ]] || return 1
+        label="${tok%%=*}"; addr="${tok#*=}"
+        [[ "$label" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+        [[ "$seen" == *" $label "* ]] && return 1
+        seen+="$label "
+        host="$addr"; port=""
+        if [[ "$addr" == *:* ]]; then
+            host="${addr%:*}"; port="${addr##*:}"
+            [[ "$port" =~ ^[0-9]+$ ]] || return 1
+            (( port >= 1 && port <= 65535 )) || return 1
+        fi
+        if [[ ! "$host" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$ ]] \
+           && [[ ! "$host" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+            return 1
+        fi
+    done
+    return 0
+}
+
 proto_tag()   { case "$1" in reality) echo "vless-reality-in" ;; hy2) echo "hy2-in" ;; esac; }
 proto_human() { case "$1" in reality) echo "Reality" ;; hy2) echo "Hysteria2" ;; esac; }
 proto_label() { case "$1" in reality) echo "TCP" ;; hy2) echo "UDP" ;; esac; }
@@ -1812,8 +1840,44 @@ def is_ip(s):
     return bool(re.match(r"^[0-9]{1,3}(\.[0-9]{1,3}){3}$", s or ""))
 
 
-def proxy_block(env, proto, name, port, slot=None):
-    srv = env.get("CONNECT_HOST") or env.get("SERVER_IP")
+ENTRY_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+ENTRY_HOST_RE = re.compile(
+    r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*|(?:[0-9]{1,3}\.){3}[0-9]{1,3})$")
+
+
+def parse_entries(env):
+    """SUB_ENTRIES：空格分隔的 LABEL=host[:port]，显式列出多条入口。
+
+    空值 → 沿用单入口（CONNECT_HOST + 协议端口），产物与历史逐字节一致。
+    非空 → 每个条目 × 每个协议出一条 base 节点（名字 <prefix>-<PROTO_LABEL>-<LABEL>），
+    条目给了端口就用它，否则用该协议端口；槽位节点不受影响。
+    """
+    raw = (env.get("SUB_ENTRIES") or "").strip()
+    out, seen = [], set()
+    for tok in raw.split():
+        if "=" not in tok:
+            raise SystemExit(f"SUB_ENTRIES 条目格式非法: {tok!r}（应为 LABEL=host[:port]）")
+        label, addr = tok.split("=", 1)
+        if not ENTRY_LABEL_RE.match(label):
+            raise SystemExit(f"SUB_ENTRIES 标签非法: {label!r}")
+        if label in seen:
+            raise SystemExit(f"SUB_ENTRIES 标签重复: {label!r}")
+        host, port = addr, None
+        if ":" in addr:
+            host, _, ps = addr.rpartition(":")
+            if not ps.isdigit() or not (1 <= int(ps) <= 65535):
+                raise SystemExit(f"SUB_ENTRIES 端口非法: {tok!r}")
+            port = int(ps)
+        if not ENTRY_HOST_RE.match(host):
+            raise SystemExit(f"SUB_ENTRIES 地址非法: {tok!r}")
+        seen.add(label)
+        out.append((label, host, port))
+    return out
+
+
+def proxy_block(env, proto, name, port, slot=None, server=None):
+    srv = server or env.get("CONNECT_HOST") or env.get("SERVER_IP")
     if proto == "reality":
         uuid = slot["VL_UUID"] if slot else env.get("VL_UUID")
         return (f'  - name: "{name}"\n'
@@ -1841,8 +1905,8 @@ def proxy_block(env, proto, name, port, slot=None):
             f"    skip-cert-verify: {skip}\n")
 
 
-def link_line(env, proto, name, port, slot=None):
-    srv = env.get("CONNECT_HOST") or env.get("SERVER_IP")
+def link_line(env, proto, name, port, slot=None, server=None):
+    srv = server or env.get("CONNECT_HOST") or env.get("SERVER_IP")
     if proto == "reality":
         uuid = slot["VL_UUID"] if slot else env.get("VL_UUID")
         fp = env.get("LINK_FP") or "chrome"
@@ -1873,13 +1937,21 @@ def render_subscriptions(env, web_root, template_path):
     prefix = env.get("NODE_PREFIX")
     provs = [p for p in env.protocols() if node_port(env, p)]
     slots = env.active_slots()
+    entries = parse_entries(env)
+    # base 节点：SUB_ENTRIES 为空 → 单入口（历史行为）；非空 → 每条目 × 每协议一条
+    if entries:
+        base_nodes = [(p, f"{prefix}-{PROTO_LABEL[p]}-{label}",
+                       eport if eport else node_port(env, p), host)
+                      for p in provs for (label, host, eport) in entries]
+    else:
+        base_nodes = [(p, f"{prefix}-{PROTO_LABEL[p]}", node_port(env, p), None) for p in provs]
     outdir = pathlib.Path(web_root) / token
     outdir.mkdir(parents=True, exist_ok=True)
 
     # provider.yaml
     prov_lines = ["proxies:\n"]
-    for p in provs:
-        prov_lines.append(proxy_block(env, p, f"{prefix}-{PROTO_LABEL[p]}", node_port(env, p)))
+    for p, name, port, esrv in base_nodes:
+        prov_lines.append(proxy_block(env, p, name, port, server=esrv))
     for n, s in slots:
         for p in slot_protos(env, s):
             prov_lines.append(proxy_block(env, p, f"{prefix}-{PROTO_LABEL[p]}-{s['LABEL']}", node_port(env, p), s))
@@ -1888,8 +1960,8 @@ def render_subscriptions(env, web_root, template_path):
 
     # links.txt
     links = []
-    for p in provs:
-        links.append(link_line(env, p, f"{prefix}-{PROTO_LABEL[p]}", node_port(env, p)))
+    for p, name, port, esrv in base_nodes:
+        links.append(link_line(env, p, name, port, server=esrv))
     for n, s in slots:
         for p in slot_protos(env, s):
             links.append(link_line(env, p, f"{prefix}-{PROTO_LABEL[p]}-{s['LABEL']}", node_port(env, p), s))
@@ -1898,23 +1970,36 @@ def render_subscriptions(env, web_root, template_path):
     # config.yaml
     tpl = pathlib.Path(template_path).read_text() if pathlib.Path(template_path).exists() else "mixed-port: 7890\nmode: rule\nrules:\n"
     srv = env.get("CONNECT_HOST") or env.get("SERVER_IP")
+    # 入口地址全部走 DIRECT，避免客户端把入口自己再塞进代理。
+    # CONNECT_HOST 始终保留：槽位节点仍连它（SUB_ENTRIES 只替换 base 节点）。
+    rule_hosts = []
+    if srv:
+        rule_hosts.append(srv)
+    for _, _, _, eh in base_nodes:
+        if eh and eh not in rule_hosts:
+            rule_hosts.append(eh)
+    if not rule_hosts:
+        rule_hosts = [srv]
     rule_lines = []
-    if is_ip(srv):
-        rule_lines.append(f"  - IP-CIDR,{srv}/32,DIRECT,no-resolve")
-    else:
-        rule_lines.append(f"  - DOMAIN,{srv},DIRECT")
+    for hh in rule_hosts:
+        if is_ip(hh):
+            rule_lines.append(f"  - IP-CIDR,{hh}/32,DIRECT,no-resolve")
+        else:
+            rule_lines.append(f"  - DOMAIN,{hh},DIRECT")
     for suffix in (env.get("DIRECT_SUFFIXES") or "").split():
         rule_lines.append(f"  - DOMAIN-SUFFIX,{suffix},DIRECT")
     body = insert_rules(tpl, rule_lines)
     body += "\n# ==================== Simple-Box 动态生成节点 ====================\nproxies:\n"
-    for p in provs:
-        body += proxy_block(env, p, f"{prefix}-{PROTO_LABEL[p]}", node_port(env, p))
+    for p, name, port, esrv in base_nodes:
+        body += proxy_block(env, p, name, port, server=esrv)
     for n, s in slots:
         for p in slot_protos(env, s):
             body += proxy_block(env, p, f"{prefix}-{PROTO_LABEL[p]}-{s['LABEL']}", node_port(env, p), s)
     body += '\nproxy-groups:\n  - name: "📌节点选择"\n    type: select\n    proxies:\n'
     for p in provs:
-        body += f'      - "{prefix}-{PROTO_LABEL[p]}"\n'
+        for bp, bname, _, _ in base_nodes:
+            if bp == p:
+                body += f'      - "{bname}"\n'
         for n, s in slots:
             if s.get("TCP_ONLY") == "true" and p != "reality":
                 continue
@@ -2041,7 +2126,7 @@ state_overlay_args() {
     local v n f
     for v in PROTO_SET VL_PORT VL_SNI VL_UUID VL_PRIVKEY VL_PUBKEY VL_SHORTID \
              HY_PORT HY_PASS HY_DOMAIN CONNECT_HOST NODE_PREFIX SERVER_IP CERT_MODE \
-             DIRECT_SUFFIXES SUB_TOKEN EXIT_SLOTS_MAX OUTBOUND_STRATEGY LINK_FP; do
+             DIRECT_SUFFIXES SUB_TOKEN EXIT_SLOTS_MAX OUTBOUND_STRATEGY LINK_FP SUB_ENTRIES; do
         [[ -n "${!v+x}" ]] && printf '%s=%s\n' "$v" "${!v:-}"
     done
     for n in $(seq 1 "${EXIT_SLOTS_MAX:-5}"); do
@@ -2215,6 +2300,16 @@ write_env_config() {
             ;;
     esac
     HY_LISTEN="$hy_listen"
+    # 多入口节点（SUB_ENTRIES）：可选配置，重写 env 时必须保留；非法值写库前拒绝。
+    local sub_entries="${SUB_ENTRIES:-}"
+    if [[ -z "${SUB_ENTRIES+x}" && -f "$ENV_FILE" ]]; then
+        sub_entries=$(grep -oP '^SUB_ENTRIES="\K[^"]*' "$ENV_FILE" 2>/dev/null || true)
+    fi
+    if ! validate_sub_entries "$sub_entries"; then
+        echo -e "${RED}内部错误: SUB_ENTRIES 取值非法 (${sub_entries})，已中止写入 ${ENV_FILE}。${PLAIN}" >&2
+        return 1
+    fi
+    SUB_ENTRIES="$sub_entries"
     # 所有槽统一写 EXIT<n>_*，由循环统一写出，加槽位只需要改 EXIT_SLOTS_MAX。
     local _env_tmp
     _env_tmp=$(mktemp "${ENV_FILE}.tmp.XXXXXX") || {
@@ -2245,6 +2340,7 @@ PROTO_SET="$(_env_dq "${PROTO_SET}")"
 DIRECT_SUFFIXES="$(_env_dq "${direct_suffixes}")"
 OUTBOUND_STRATEGY="$(_env_dq "${outbound_strategy}")"
 LINK_FP="$(_env_dq "${link_fp}")"
+SUB_ENTRIES="$(_env_dq "${sub_entries}")"
 EOF
         for ((_n = 1; _n <= EXIT_SLOTS_MAX; _n++)); do
             for _f in TYPE METHOD SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY; do

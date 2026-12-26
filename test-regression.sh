@@ -3441,6 +3441,187 @@ _s543=$( ( source "$TARGET" >/dev/null 2>&1
     || bad "54.3 exit_save_slot 未保存 SS-2022 字段" "$_s543"
 rm -f "$_e54"
 
+group "55. 多入口节点（SUB_ENTRIES）"
+
+G55="$TMPD/g55"; mkdir -p "$G55/web"
+_mk55() { # $1 = SUB_ENTRIES 原样写入（空串 = 显式空）
+    cp "$SCRIPT_DIR/tests/golden/env.conf" "$G55/env.conf"
+    printf 'SUB_ENTRIES="%s"\n' "${1:-}" >> "$G55/env.conf"
+    return 0
+}
+_render55() {
+    rm -rf "$G55/web"; mkdir -p "$G55/web"
+    (
+      ENV_FILE="$G55/env.conf"; CONF_FILE="$G55/config.json"; WEB_DIR="$G55/web"
+      CERT_DIR="/etc/sing-box/cert"
+      TEMPLATE_FILE="$SCRIPT_DIR/tests/golden/template.yaml"
+      for _v in $(compgen -v 'EXIT' | grep -E '^EXIT[0-9]'); do unset "$_v"; done
+      unset VL_PORT VL_SNI VL_UUID VL_PRIVKEY VL_PUBKEY VL_SHORTID VL_HANDSHAKE_HOST VL_HANDSHAKE_PORT
+      unset HY_PORT HY_PASS HY_DOMAIN HY_LISTEN PROTO_SET CERT_MODE CONNECT_HOST NODE_PREFIX SERVER_IP
+      unset SUB_TOKEN SUB_PORT DIRECT_SUFFIXES RENDER_WEB OUTBOUND_STRATEGY LINK_FP SUB_ENTRIES
+      RENDER_WEB="$G55/web"
+      render_env >/dev/null 2>&1
+    )
+}
+_ENT55="CN2-US=rscn2.example.net 4837-US=rs4837.example.net FlawlessNode-US=fn.example.net:38145"
+
+# 55.1 空值：三份订阅产物必须与黄金夹具逐字节一致（零行为变化）
+_mk55 ""
+_render55
+for _f in provider.yaml config.yaml links.txt; do
+    if cmp -s "$SCRIPT_DIR/tests/golden/$_f" "$G55/web/goldtoken/$_f"; then
+        ok "55.1 空 SUB_ENTRIES 产物与夹具一致（$_f）"
+    else
+        bad "55.1 空 SUB_ENTRIES 改变了产物（$_f）" "$(diff "$SCRIPT_DIR/tests/golden/$_f" "$G55/web/goldtoken/$_f" 2>/dev/null | head -3 | tr '\n' ' ')"
+    fi
+done
+
+# 55.2 三条入口：每个条目 × 每个协议出一条 base 节点，槽位节点仍连 CONNECT_HOST
+_mk55 "$_ENT55"
+_render55
+_r55=$(python3 - "$G55/web/goldtoken/provider.yaml" <<'PY'
+import re, sys
+txt = open(sys.argv[1]).read()
+blocks = re.split(r'\n\s*- name: ', txt)[1:]
+got = {}
+order = []
+for b in blocks:
+    name = b.split('\n', 1)[0].strip().strip('"')
+    srv = re.search(r'^\s+server:\s*(\S+)', b, re.M)
+    port = re.search(r'^\s+port:\s*(\S+)', b, re.M)
+    got[name] = (srv.group(1) if srv else None, port.group(1) if port else None)
+    order.append(name)
+exp = {
+    "GOLD-TCP-CN2-US": ("rscn2.example.net", "443"),
+    "GOLD-TCP-4837-US": ("rs4837.example.net", "443"),
+    "GOLD-TCP-FlawlessNode-US": ("fn.example.net", "38145"),
+    "GOLD-UDP-CN2-US": ("rscn2.example.net", "8443"),
+    "GOLD-UDP-4837-US": ("rs4837.example.net", "8443"),
+    "GOLD-UDP-FlawlessNode-US": ("fn.example.net", "38145"),
+    "GOLD-TCP-ISIF": ("gold.example.net", "443"),
+    "GOLD-UDP-ISIF": ("gold.example.net", "8443"),
+    "GOLD-TCP-SL": ("gold.example.net", "443"),
+    "GOLD-UDP-SL": ("gold.example.net", "8443"),
+}
+ok = (len(order) == 10 and all(got.get(k) == v for k, v in exp.items())
+      and order[:3] == ["GOLD-TCP-CN2-US", "GOLD-TCP-4837-US", "GOLD-TCP-FlawlessNode-US"])
+print("OK" if ok else f"BAD {order} {got}")
+PY
+)
+[[ "$_r55" == "OK" ]] && ok "55.2 三条入口 × 两协议 + 槽位节点（名称/地址/端口）" \
+    || bad "55.2 多入口节点渲染不符合预期" "$_r55"
+
+# 55.3 links.txt：每条入口的 vless/hy2 链接地址与端口正确、槽位链接不变
+_r55l=$(python3 - "$G55/web/goldtoken/links.txt" "$SCRIPT_DIR/tests/golden/env.conf" <<'PY'
+import re, sys
+lines = [l for l in open(sys.argv[1]).read().splitlines() if l.strip()]
+env = open(sys.argv[2]).read()
+pw = re.search(r'^HY_PASS="(.*)"$', env, re.M)
+pw = pw.group(1) if pw else ""
+need = [
+    "vless://11111111-1111-1111-1111-111111111111@rscn2.example.net:443?",
+    "vless://11111111-1111-1111-1111-111111111111@rs4837.example.net:443?",
+    "vless://11111111-1111-1111-1111-111111111111@fn.example.net:38145?",
+]
+ok = all(any(n in l for l in lines) for n in need)
+ok = ok and any(l.endswith("#GOLD-TCP-FlawlessNode-US") for l in lines)
+ok = ok and any(f"hy2://{pw}@fn.example.net:38145/?" in l for l in lines)
+ok = ok and any(l.endswith("#GOLD-TCP-ISIF") and "@gold.example.net:443?" in l for l in lines)
+print("OK" if ok else "BAD " + str(len(lines)))
+PY
+)
+[[ "$_r55l" == "OK" ]] && ok "55.3 多入口链接地址/端口正确，槽位链接不变" \
+    || bad "55.3 多入口 links.txt 异常" "$_r55l"
+
+# 55.4 config.yaml：入口全部 DIRECT（含 CONNECT_HOST 给槽位），分组列出三条入口
+_r55c=$(python3 - "$G55/web/goldtoken/config.yaml" <<'PY'
+import sys
+t = open(sys.argv[1]).read()
+need = [
+    "  - DOMAIN,gold.example.net,DIRECT",
+    "  - DOMAIN,rscn2.example.net,DIRECT",
+    "  - DOMAIN,rs4837.example.net,DIRECT",
+    "  - DOMAIN,fn.example.net,DIRECT",
+    '      - "GOLD-TCP-CN2-US"',
+    '      - "GOLD-TCP-4837-US"',
+    '      - "GOLD-TCP-FlawlessNode-US"',
+    '      - "GOLD-TCP-ISIF"',
+]
+missing = [n for n in need if n not in t]
+print("OK" if not missing else "BAD " + str(missing))
+PY
+)
+[[ "$_r55c" == "OK" ]] && ok "55.4 config.yaml 入口 DIRECT 规则与分组完整" \
+    || bad "55.4 config.yaml 多入口输出不完整" "$_r55c"
+
+# 55.5 非法 SUB_ENTRIES：渲染器必须失败（不产出半截配置）
+_r55bad=0
+for _v in "BAD" "L=h:70000" "L=h:0" "L=h:abc" "A=h1 A=h2" "L=bad_host!" "=h" "L=a=b"; do
+    _mk55 "$_v"
+    if _render55; then
+        _r55bad=1
+        bad "55.5 非法 SUB_ENTRIES 未被渲染器拒绝: $_v"
+    fi
+done
+[[ $_r55bad -eq 0 ]] && ok "55.5 非法 SUB_ENTRIES 全部被渲染器拒绝"
+
+# 55.6 bash validate_sub_entries 与渲染器同口径
+if validate_sub_entries "$_ENT55" && validate_sub_entries "" && validate_sub_entries "A=1.2.3.4:443"; then
+    ok "55.6 合法 SUB_ENTRIES 通过校验"
+else
+    bad "55.6 合法 SUB_ENTRIES 被拒"
+fi
+_r55vb=0
+for _v in "BAD" "L=h:70000" "A=h1 A=h2" "L=bad_host!" "L=[::1]:443"; do
+    if validate_sub_entries "$_v"; then _r55vb=1; bad "55.6 非法 SUB_ENTRIES 通过校验: $_v"; fi
+done
+[[ $_r55vb -eq 0 ]] && ok "55.6 非法 SUB_ENTRIES 被 bash 校验拒绝"
+
+# 55.7 write_env_config：未设置时保留旧值；显式空串清空
+G55W="$G55/w.conf"; cp "$SCRIPT_DIR/tests/golden/env.conf" "$G55W"
+printf 'SUB_ENTRIES="%s"\n' "$_ENT55" >> "$G55W"
+( ENV_FILE="$G55W"
+  unset SUB_ENTRIES
+  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
+  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
+  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok55
+  hy_domain=""; target_host=203.0.113.11
+  write_env_config 2>/dev/null || true
+)
+if grep -qxF "SUB_ENTRIES=\"$_ENT55\"" "$G55W"; then
+    ok "55.7 重写 env.conf 保留 SUB_ENTRIES"
+else
+    bad "55.7 重写 env.conf 丢失 SUB_ENTRIES" "$(grep '^SUB_ENTRIES=' "$G55W" | head -1)"
+fi
+( ENV_FILE="$G55W"
+  SUB_ENTRIES=""
+  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
+  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
+  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok55
+  hy_domain=""; target_host=203.0.113.11
+  write_env_config 2>/dev/null || true
+)
+if grep -qx 'SUB_ENTRIES=""' "$G55W"; then
+    ok "55.7 显式空串清空 SUB_ENTRIES"
+else
+    bad "55.7 显式空串未清空 SUB_ENTRIES" "$(grep '^SUB_ENTRIES=' "$G55W" | head -1)"
+fi
+
+# 55.8 write_env_config 拒绝非法 SUB_ENTRIES 且不落盘
+( ENV_FILE="$G55/bad.conf"
+  SUB_ENTRIES="BAD"
+  node_prefix=SB; server_ip=203.0.113.11; vl_port=443; vl_sni=gh.example.com
+  user_uuid="11111111-1111-1111-1111-111111111111"; vl_privkey=K; vl_pubkey=P; vl_shortid=ab
+  hy_port=8443; hy_password=pw; sub_port=8444; sub_token=tok55
+  hy_domain=""; target_host=203.0.113.11
+  write_env_config 2>/dev/null
+)
+if [[ $? -ne 0 && ! -f "$G55/bad.conf" ]]; then
+    ok "55.8 非法 SUB_ENTRIES 被 write_env_config 拒绝且不落盘"
+else
+    bad "55.8 非法 SUB_ENTRIES 被写进 env.conf"
+fi
+
 # ---------- 汇总 ----------
 printf '\n\033[1m================ 测试汇总 ================\033[0m\n'
 printf '通过: \033[32m%d\033[0m   失败: \033[31m%d\033[0m   总计: %d\n' "$PASS" "$FAIL" "$((PASS+FAIL))"

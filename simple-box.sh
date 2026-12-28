@@ -1675,7 +1675,7 @@ class Env:
 
     def active_slots(self):
         out = []
-        for n in range(1, int(self.get("EXIT_SLOTS_MAX", "5") or 5) + 1):
+        for n in range(1, int(self.get("EXIT_SLOTS_MAX", "6") or 6) + 1):
             s = self.slot(n)
             if (s["SERVER"] and s["PORT"].isdigit()
                     and s["TYPE"].lower() not in ("none", "off", "disabled")):
@@ -2521,7 +2521,7 @@ install_node() {
         echo -e "\n${GRAY}──────── ${BOLD}[1/3] VLESS-Reality${PLAIN}"
 
         while true; do
-            ask_trim "请输入 Reality 监听端口 [默认: ${CYAN}${old_vl_port:-443}${PLAIN}]: " "${old_vl_port:-443}" vl_port
+            ask_trim "请输入 Reality 监听端口 [默认: ${CYAN}${old_vl_port:-443}${PLAIN}]: " "${old_vl_port:-443}" d_vl_port
             if [[ "${ASK_EOF:-0}" == "1" ]]; then
                 echo -e "${RED}输入结束，安装中止。${PLAIN}"; return 1
             fi
@@ -2598,7 +2598,7 @@ install_node() {
                 _site_default="${old_vl_sni:-www.icloud.com}"
             fi
             while true; do
-                ask "请输入 Reality 借壳伪装域名 [默认: ${CYAN}${_site_default}${PLAIN}]: " vl_sni
+                ask "请输入 Reality 借壳伪装域名 [默认: ${CYAN}${_site_default}${PLAIN}]: " d_vl_sni
                 if [[ "${ASK_EOF:-0}" == "1" ]]; then
                     echo -e "${RED}输入结束，安装中止。${PLAIN}"; return 1
                 fi
@@ -2649,7 +2649,7 @@ install_node() {
             if [[ "${ASK_EOF:-0}" == "1" ]]; then
                 echo -e "${RED}输入结束，安装中止。${PLAIN}"; return 1
             fi
-            d_hy_domain=$(trim_string "$d_hy_domain")
+            d_hy_domain=$(trim_string "$hy_domain")
 
             case "${d_hy_domain,,}" in
                 "") echo -e "${RED}必须填域名；确实要用 IP 自签请输入字母 ip 或本机公网 IP（自签只适用于 IP 直连，不推荐）${PLAIN}"; continue ;;
@@ -2716,7 +2716,7 @@ install_node() {
     local d_hy_port="${old_hy_port:-8443}"
     if proto_in_set hy2; then
         while true; do
-            ask_trim "请输入 Hysteria2 主监听 UDP 端口 [默认: ${CYAN}${old_hy_port:-8443}${PLAIN}]: " "${old_hy_port:-8443}" hy_port
+            ask_trim "请输入 Hysteria2 主监听 UDP 端口 [默认: ${CYAN}${old_hy_port:-8443}${PLAIN}]: " "${old_hy_port:-8443}" d_hy_port
             if [[ "${ASK_EOF:-0}" == "1" ]]; then
                 echo -e "${RED}输入结束，安装中止。${PLAIN}"; return 1
             fi
@@ -2731,7 +2731,7 @@ install_node() {
     echo -e "\n${GRAY}──────── ${BOLD}[3/3] 订阅与节点${PLAIN}"
     local d_sub_port
     while true; do
-        ask_trim "请输入 Caddy 订阅监听端口 [默认: ${CYAN}${old_sub_port:-8444}${PLAIN}]: " "${old_sub_port:-8444}" sub_port
+        ask_trim "请输入 Caddy 订阅监听端口 [默认: ${CYAN}${old_sub_port:-8444}${PLAIN}]: " "${old_sub_port:-8444}" d_sub_port
         if [[ "${ASK_EOF:-0}" == "1" ]]; then
             echo -e "${RED}输入结束，安装中止。${PLAIN}"; return 1
         fi
@@ -2742,7 +2742,7 @@ install_node() {
     done
 
     local d_node_prefix
-    ask_trim "请输入节点名称前缀 (如 HK / US / JP) [默认: ${CYAN}${old_prefix:-Node}${PLAIN}]: " "${old_prefix:-Node}" node_prefix
+    ask_trim "请输入节点名称前缀 (如 HK / US / JP) [默认: ${CYAN}${old_prefix:-Node}${PLAIN}]: " "${old_prefix:-Node}" d_node_prefix
     # 去掉会破坏 YAML/URI 的字符（引号、逗号、井号、冒号、反斜杠）
     d_node_prefix=$(printf '%s' "$d_node_prefix" | tr -d '\"'"'"',#:\\')
     [[ -z "$d_node_prefix" ]] && d_node_prefix="Node"
@@ -3159,9 +3159,9 @@ uninstall_all() {
 # 槽 1 沿用历史字段与 tag（exit-vless-in / exit-hy2-in / exit-out），
 # 槽 n>1 用 EXIT<n>_* 字段与 exit<n>-* tag。槽 1 的字段名与 tag 一个都不许改：
 # 存量节点的订阅、客户端配置全都指着它们。
-EXIT_SLOTS_MAX=5
+EXIT_SLOTS_MAX=6
 # 可选 env 键（写 env 时 unset 从旧文件捞回、显式空串覆盖清空）
-OPTIONAL_ENV_KEYS=(DIRECT_SUFFIXES OUTBOUND_STRATEGY LINK_FP HY_LISTEN SUB_ENTRIES)
+OPTIONAL_ENV_KEYS=(DIRECT_SUFFIXES OUTBOUND_STRATEGY LINK_FP HY_LISTEN SUB_ENTRIES EXIT_SLOTS_MAX)
 # 出口槽位字段（EXIT<n>_<字段>）
 EXIT_SLOT_FIELDS=(TYPE METHOD SERVER PORT PASS SNI SKIP_CERT LABEL VL_UUID HY_PW TCP_ONLY)
 EXIT_SS_METHOD="2022-blake3-aes-128-gcm"

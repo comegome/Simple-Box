@@ -669,18 +669,43 @@ if [[ -s "$E2E/config.json" ]]; then
     ok "11.1 配置已生成"
     P=$(stat -c %a "$E2E/config.json")
     [[ "$P" == "600" ]] && ok "11.2 配置权限 600" || bad "11.2 配置权限为 $P"
-    if command -v jq >/dev/null 2>&1 && jq -e . "$E2E/config.json" >/dev/null 2>&1; then
-        ok "11.3 JSON 合法"
-        N=$(jq '.inbounds | length' "$E2E/config.json")
-        [[ "$N" == "2" ]] && ok "11.4 inbounds 数量为 2 (vless + hysteria2)" || bad "11.4 inbounds 数量为 $N"
-        T=$(jq -r '[.inbounds[].type] | join(",")' "$E2E/config.json")
-        [[ "$T" == "vless,hysteria2" ]] && ok "11.5 协议类型正确" || bad "11.5 协议类型为 $T"
-        VP=$(jq -r '.inbounds[] | select(.type=="vless") | .listen_port' "$E2E/config.json")
-        [[ "$VP" == "443" ]] && ok "11.6 VLESS 端口正确" || bad "11.6 VLESS 端口为 $VP"
-        HP2=$(jq -r '.inbounds[] | select(.type=="hysteria2") | .listen_port' "$E2E/config.json")
-        [[ "$HP2" == "8443" ]] && ok "11.7 Hy2 端口正确" || bad "11.7 Hy2 端口为 $HP2"
+    _json_ok=0; N=""; T=""; VP=""; HP2=""
+    if command -v jq >/dev/null 2>&1; then
+        if jq -e . "$E2E/config.json" >/dev/null 2>&1; then
+            _json_ok=1
+            ok "11.3 JSON 合法"
+            N=$(jq '.inbounds | length' "$E2E/config.json")
+            T=$(jq -r '[.inbounds[].type] | join(",")' "$E2E/config.json")
+            VP=$(jq -r '.inbounds[] | select(.type=="vless") | .listen_port' "$E2E/config.json")
+            HP2=$(jq -r '.inbounds[] | select(.type=="hysteria2") | .listen_port' "$E2E/config.json")
+        else
+            bad "11.3 JSON 非法"
+        fi
+    elif command -v python3 >/dev/null 2>&1; then
+        if _json_vals=$(python3 - "$E2E/config.json" 2>/dev/null <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+ins = d.get("inbounds", [])
+print(len(ins))
+print(",".join(str(i.get("type", "")) for i in ins))
+print(next((i.get("listen_port", "") for i in ins if i.get("type") == "vless"), ""))
+print(next((i.get("listen_port", "") for i in ins if i.get("type") == "hysteria2"), ""))
+PY
+        ); then
+            _json_ok=1
+            ok "11.3 JSON 合法"
+            { IFS= read -r N; IFS= read -r T; IFS= read -r VP; IFS= read -r HP2; } <<< "$_json_vals"
+        else
+            bad "11.3 JSON 非法"
+        fi
     else
-        bad "11.3 JSON 非法"
+        bad "11.3 缺少 jq/python3，无法验证 JSON" "jq 和 python3 都不存在"
+    fi
+    if [[ "$_json_ok" == "1" ]]; then
+        [[ "$N" == "2" ]] && ok "11.4 inbounds 数量为 2 (vless + hysteria2)" || bad "11.4 inbounds 数量为 $N"
+        [[ "$T" == "vless,hysteria2" ]] && ok "11.5 协议类型正确" || bad "11.5 协议类型为 $T"
+        [[ "$VP" == "443" ]] && ok "11.6 VLESS 端口正确" || bad "11.6 VLESS 端口为 $VP"
+        [[ "$HP2" == "8443" ]] && ok "11.7 Hy2 端口正确" || bad "11.7 Hy2 端口为 $HP2"
     fi
     # 敏感字段确实写入（非空壳）
     U=$(cat "$E2E/.uuid" 2>/dev/null); PK=$(cat "$E2E/.pk" 2>/dev/null); HP=$(cat "$E2E/.hp" 2>/dev/null)
@@ -1825,9 +1850,9 @@ else
     bad "30.6 render_and_reload 仍依赖小写搬运"
 fi
 
-# 30.7 槽位上限常量存在且本版锁死为 1
+# 30.7 槽位上限常量存在且本版锁死为 6
 _max=$(grep -oP '^EXIT_SLOTS_MAX=\K[0-9]+' "$TARGET" | head -1)
-[[ "$_max" == "5" ]] && ok "30.7 EXIT_SLOTS_MAX=5（槽 1..5）" \
+[[ "$_max" == "6" ]] && ok "30.7 EXIT_SLOTS_MAX=6（槽 1..6）" \
     || bad "30.7 EXIT_SLOTS_MAX 取值异常" "=${_max:-未定义}"
 
 group "31. 第二出口（hy2-only）与菜单"
@@ -1914,7 +1939,7 @@ _slots_active=$( (unset EXIT_SERVER EXIT_PORT EXIT_PASS EXIT_SNI EXIT_UUID EXIT_
   exit_active_slots | tr '\n' ' ') )
 _s1rule=$(sed -n 3p "$SB31/slot1only" 2>/dev/null || true)
 [[ "$_s1" == "vless-reality-in hy2-in" && "$_s1o" == "direct exit-out" && "$_s1rule" == "1" \
-   && "$_max31" == "5" && "$_slots_active" == "1 " ]] \
+   && "$_max31" == "6" && "$_slots_active" == "1 " ]] \
     && ok "31.3 槽 2 为空时只生成槽 1 的中转单元（槽 2 结构存在但不生效）" \
     || bad "31.3 槽 2 为空仍产生多余结构" "$_s1 / $_s1o"
 
@@ -2714,7 +2739,6 @@ VL_SHORTID=sid; VL_PORT=443; VL_SNI=example.com; HY_PORT=8443; SUB_PORT=8444; SU
 HY_DOMAIN=""; TARGET_HOST="203.0.113.9"
 _evil='p$(touch /tmp/simbo_pwn_44b)"尾`'
 HY_PASS="$_evil"
-set_env_scene
 if write_env_config >/dev/null 2>&1; then
     if [[ -e /tmp/simbo_pwn_44b ]]; then
         bad "44.2 恶意密码被执行（RCE 未堵住）"

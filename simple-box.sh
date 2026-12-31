@@ -3152,7 +3152,7 @@ uninstall_all() {
 # 1. VLESS-Reality 独立模块配置
 
 # ==================== 出站槽位 ====================
-# 结构按 N 槽写，上限由 EXIT_SLOTS_MAX 锁死（5）；env 持久化由循环按槽写出，
+# 结构按 N 槽写，上限由 EXIT_SLOTS_MAX 锁死（6）；env 持久化由循环按槽写出，
 # 加槽位只需要改这个常量（入口端口表 EXIT_ENTRY_PORT_PAIRS 够长即可）。
 # 注意：多 user + auth_user 改造后，所有槽实际共用 443(VL)/8443(Hy2) 两个入站，
 # EXIT<n>_ENTRY_* 只用于面板显示与端口冲突校验，不再各自起监听。

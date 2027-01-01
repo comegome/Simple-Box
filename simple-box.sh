@@ -1868,8 +1868,8 @@ def link_line(env, proto, name, port, slot=None, server=None):
     srv = server or env.get("CONNECT_HOST") or env.get("SERVER_IP")
     if proto == "reality":
         uuid = slot["VL_UUID"] if slot else env.get("VL_UUID")
-        fp = env.get("LINK_FP") or "chrome"
-        fp_key = "fingerprint" if env.get("LINK_FP") else "fp"
+        fp = env.get("LINK_FP") or "Chrome155"
+        fp_key = "fingerprint"
         return ("vless://%s@%s:%s?security=reality&encryption=none&pbk=%s&headerType=none&%s=%s"
                 "&type=tcp&flow=xtls-rprx-vision&sni=%s&sid=%s#%s"
                 % (uuid, srv, port, env.get("VL_PUBKEY"), fp_key, fp, env.get("VL_SNI"), env.get("VL_SHORTID"), name))
@@ -2168,6 +2168,8 @@ write_env_config() {
                         ;;
                 esac ;;
             LINK_FP)
+                # Shadowrocket links.txt 指纹：默认 Chrome155；显式非空值覆盖，旧 env 空值也迁移到默认。
+                [[ -n "$_val" ]] || _val="Chrome155"
                 if [[ -n "$_val" && ! "$_val" =~ ^[A-Za-z0-9_.-]+$ ]]; then
                     echo -e "${RED}内部错误: LINK_FP 取值非法 (${_val})，已中止写入 ${ENV_FILE}。${PLAIN}" >&2
                     return 1
